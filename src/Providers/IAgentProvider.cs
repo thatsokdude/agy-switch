@@ -16,6 +16,7 @@ namespace AntigravitySwitcher.Providers
         bool SupportsCliIsolation { get; }
         bool RequiresLiveSessionForLogin { get; }
         string TargetCredentialName { get; }
+        string WatchFilePath { get; }
 
         ProviderEnvironmentStatus DetectEnvironment();
         byte[] ReadActiveCredentialBytes();

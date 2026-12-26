@@ -220,16 +220,16 @@ namespace AntigravitySwitcher.Providers
                 catch { }
             }
 
-            DateTime gracefulDeadline = DateTime.UtcNow.AddMilliseconds(1800);
+            DateTime gracefulDeadline = DateTime.UtcNow.AddMilliseconds(1200);
             while (DateTime.UtcNow < gracefulDeadline)
             {
                 ct.ThrowIfCancellationRequested();
                 if (findPids().Count == 0)
                 {
-                    await Task.Delay(200, ct).ConfigureAwait(false);
+                    await Task.Delay(120, ct).ConfigureAwait(false);
                     return true;
                 }
-                await Task.Delay(150, ct).ConfigureAwait(false);
+                await Task.Delay(60, ct).ConfigureAwait(false);
             }
 
             foreach (int pid in findPids())
@@ -253,10 +253,10 @@ namespace AntigravitySwitcher.Providers
                 ct.ThrowIfCancellationRequested();
                 if (findPids().Count == 0)
                 {
-                    await Task.Delay(250, ct).ConfigureAwait(false);
+                    await Task.Delay(150, ct).ConfigureAwait(false);
                     return true;
                 }
-                await Task.Delay(150, ct).ConfigureAwait(false);
+                await Task.Delay(60, ct).ConfigureAwait(false);
             }
 
             throw new TimeoutException(string.Format(

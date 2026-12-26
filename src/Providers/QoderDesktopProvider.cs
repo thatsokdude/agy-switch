@@ -68,6 +68,7 @@ namespace AntigravitySwitcher.Providers
         public bool SupportsCliIsolation { get { return false; } }
         public bool RequiresLiveSessionForLogin { get { return true; } }
         public string TargetCredentialName { get { return @"%APPDATA%\com.qoder.app.stable\auth.v1.dat"; } }
+        public string WatchFilePath { get { return _authFilePath; } }
 
         public ProviderEnvironmentStatus DetectEnvironment()
         {
@@ -318,7 +319,11 @@ namespace AntigravitySwitcher.Providers
                     try
                     {
                         CloseDesktopAppAsync(CancellationToken.None, null).GetAwaiter().GetResult();
+                        // Remove stale auth.v1.lock if Qoder left one behind during cancel
+                        string lockPath = Path.Combine(_userDataDir, "auth.v1.lock");
+                        if (File.Exists(lockPath)) { try { File.Delete(lockPath); } catch { } }
                         WriteActiveCredentialBytes(backupLive);
+                        LaunchDesktopApp();
                     }
                     catch { }
                 }

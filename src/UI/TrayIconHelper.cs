@@ -7,6 +7,7 @@ using System.Drawing.Text;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using AntigravitySwitcher.Core;
 using AntigravitySwitcher.Models;
 
 namespace AntigravitySwitcher.UI
@@ -14,7 +15,7 @@ namespace AntigravitySwitcher.UI
     /// <summary>
     /// Native Windows system tray icon:
     /// - Shows live remaining quota percentage (when enabled & available) OR the embedded iOS glass cat-paw app icon
-    /// - Right-click menu supports 1-click switching across Antigravity, Codex, and Qoder accounts directly from the tray!
+    /// - Right-click menu supports 1-click Smart Switch ("Best Quota") and direct switching across Antigravity, Codex, and Qoder
     /// </summary>
     public sealed class TrayIconHelper : IDisposable
     {
@@ -47,7 +48,7 @@ namespace AntigravitySwitcher.UI
             _baseAppIcon = TryExtractAppIcon();
 
             _notifyIcon = new NotifyIcon();
-            _notifyIcon.Text = "AGY Switch — Antigravity · Codex · Qoder";
+            _notifyIcon.Text = "AGY Switch v" + UpdateChecker.CurrentVersion;
             _notifyIcon.Visible = true;
             _notifyIcon.MouseClick += OnMouseClick;
             _notifyIcon.MouseDoubleClick += delegate { if (_onOpenWindow != null) _onOpenWindow(); };
@@ -95,7 +96,7 @@ namespace AntigravitySwitcher.UI
             bool isWarn = showPct && snapshot.Settings.LowUsageThresholdPercent > 0 && activePct.Value <= snapshot.Settings.LowUsageThresholdPercent;
             UpdateIcon(showPct ? activePct : null, isWarn);
 
-            string tip = "AGY Switch";
+            string tip = "AGY Switch v" + UpdateChecker.CurrentVersion;
             if (!string.IsNullOrEmpty(activeEmail))
             {
                 tip = activePct.HasValue
@@ -124,6 +125,19 @@ namespace AntigravitySwitcher.UI
             openItem.Click += delegate { if (_onOpenWindow != null) _onOpenWindow(); };
             menu.Items.Add(openItem);
 
+            // Smart Switch shortcut when a non-active account in the current provider has highest quota
+            AccountRowView bestRow = FindBestNonActive(snapshot);
+            if (bestRow != null)
+            {
+                string bestId = bestRow.Profile.Id;
+                int? bestPct = bestRow.Usage.GetPreferredPercent(snapshot.Settings.StatusBarUsageWindow);
+                string smartText = string.Format("Smart Switch: {0} ({1}%)", bestRow.Profile.GetPreferredTitle(), bestPct.HasValue ? bestPct.Value : 0);
+                ToolStripMenuItem smartItem = new ToolStripMenuItem(smartText);
+                smartItem.Enabled = !snapshot.IsBusy;
+                smartItem.Click += delegate { if (_onQuickSwitch != null) _onQuickSwitch(bestId); };
+                menu.Items.Add(smartItem);
+            }
+
             // Group quick-switch items by provider (Antigravity, Codex, Qoder)
             if (snapshot.Providers != null && snapshot.AllAccounts != null && snapshot.AllAccounts.Count > 0)
             {
@@ -145,7 +159,7 @@ namespace AntigravitySwitcher.UI
                         string label = string.IsNullOrWhiteSpace(row.Profile.Note)
                             ? row.Profile.Email
                             : (row.Profile.Note + " (" + row.Profile.Email + ")");
-                        int? pct = (row.Usage != null && row.Usage.Status == "ok")
+                        int? pct = (row.Usage != null && (row.Usage.Status == "ok" || row.Usage.Status == "stale"))
                             ? row.Usage.GetPreferredPercent(snapshot.Settings.StatusBarUsageWindow)
                             : null;
                         if (pct.HasValue) label += "  —  " + pct.Value + "%";
@@ -181,6 +195,27 @@ namespace AntigravitySwitcher.UI
             {
                 try { oldMenu.Dispose(); } catch { }
             }
+        }
+
+        private static AccountRowView FindBestNonActive(SwitcherSnapshot snapshot)
+        {
+            if (snapshot == null || snapshot.Accounts == null || snapshot.Accounts.Count < 2) return null;
+            string prefWindow = snapshot.Settings != null ? snapshot.Settings.StatusBarUsageWindow : "fiveHour";
+
+            AccountRowView best = null;
+            int bestPct = 0;
+            foreach (AccountRowView row in snapshot.Accounts)
+            {
+                if (row.IsActive) continue;
+                if (row.Usage == null || (row.Usage.Status != "ok" && row.Usage.Status != "stale")) continue;
+                int? pct = row.Usage.GetPreferredPercent(prefWindow);
+                if (pct.HasValue && pct.Value > bestPct)
+                {
+                    bestPct = pct.Value;
+                    best = row;
+                }
+            }
+            return best;
         }
 
         private void UpdateIcon(int? percent, bool isWarning)

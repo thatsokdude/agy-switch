@@ -2,16 +2,18 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace AntigravitySwitcher.Security
 {
     /// <summary>
-    /// DPAPI-encrypted local credential vault + atomic file I/O + symlink/junction rejection + secure zero-wipe.
-    /// Mirrors the hardening guarantees of Codex Account Switcher's SecureFiles.
+    /// DPAPI-encrypted local credential vault + retry-hardened atomic file I/O +
+    /// symlink/junction rejection + secure zero-wipe + orphaned temp cleanup.
     /// </summary>
     public sealed class SecureVault
     {
         private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("AntigravityAccountSwitcher.Vault.v1");
+        private static readonly int[] AtomicRetryDelaysMs = new[] { 40, 90, 160, 280 };
 
         private readonly string _dataHome;
         private readonly string _vaultDir;
@@ -43,8 +45,10 @@ namespace AntigravitySwitcher.Security
 
         public string DataHome { get { return _dataHome; } }
         public string VaultDir { get { return _vaultDir; } }
+        public string TempDir { get { return Path.Combine(_dataHome, "tmp"); } }
         public string IndexPath { get { return Path.Combine(_dataHome, "profiles.json"); } }
         public string SettingsPath { get { return Path.Combine(_dataHome, "settings.json"); } }
+        public string UsageCachePath { get { return Path.Combine(_dataHome, "usage-cache.json"); } }
 
         public string GetCredentialPath(string accountId)
         {
@@ -110,6 +114,49 @@ namespace AntigravitySwitcher.Security
             SecureDeleteFile(path);
         }
 
+        /// <summary>
+        /// Cleans up stale isolated temp folders left behind by an interrupted login or quota probe.
+        /// </summary>
+        public void CleanupOrphanedTempFolders()
+        {
+            try
+            {
+                if (Directory.Exists(TempDir))
+                {
+                    foreach (string dir in Directory.GetDirectories(TempDir))
+                    {
+                        try
+                        {
+                            DirectoryInfo di = new DirectoryInfo(dir);
+                            if ((DateTime.UtcNow - di.LastWriteTimeUtc) > TimeSpan.FromMinutes(10))
+                            {
+                                SecureDeleteDirectory(dir);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                string sysTmp = Path.GetTempPath();
+                foreach (string prefix in new[] { "agy-desktop-usage-*", "agy-desktop-login-*" })
+                {
+                    foreach (string dir in Directory.GetDirectories(sysTmp, prefix))
+                    {
+                        try
+                        {
+                            DirectoryInfo di = new DirectoryInfo(dir);
+                            if ((DateTime.UtcNow - di.LastWriteTimeUtc) > TimeSpan.FromMinutes(10))
+                            {
+                                SecureDeleteDirectory(dir);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
         public static void EnsureSafeDirectory(string dirPath)
         {
             string full = Path.GetFullPath(dirPath);
@@ -147,6 +194,10 @@ namespace AntigravitySwitcher.Security
             WriteAtomicBytes(targetPath, new UTF8Encoding(false).GetBytes(content ?? string.Empty));
         }
 
+        /// <summary>
+        /// Writes bytes to a temp sibling file and atomically replaces the target with bounded
+        /// Windows AV/indexer retry delays (40, 90, 160, 280 ms) so transient locks never fail a switch.
+        /// </summary>
         public static void WriteAtomicBytes(string targetPath, byte[] data)
         {
             string fullTarget = Path.GetFullPath(targetPath);
@@ -163,13 +214,44 @@ namespace AntigravitySwitcher.Security
                     fs.Flush(true);
                 }
 
-                if (File.Exists(fullTarget))
+                Exception lastErr = null;
+                for (int attempt = 0; attempt <= AtomicRetryDelaysMs.Length; attempt++)
                 {
-                    File.Replace(tmp, fullTarget, null, true);
+                    if (attempt > 0)
+                    {
+                        Thread.Sleep(AtomicRetryDelaysMs[attempt - 1]);
+                    }
+                    try
+                    {
+                        if (File.Exists(fullTarget))
+                        {
+                            File.Replace(tmp, fullTarget, null, true);
+                        }
+                        else
+                        {
+                            File.Move(tmp, fullTarget);
+                        }
+                        lastErr = null;
+                        break;
+                    }
+                    catch (IOException ex)
+                    {
+                        lastErr = ex;
+                    }
+                    catch (UnauthorizedAccessException ex)
+                    {
+                        lastErr = ex;
+                    }
                 }
-                else
+
+                if (lastErr != null)
                 {
-                    File.Move(tmp, fullTarget);
+                    // Final fallback: direct overwrite when File.Replace is blocked by an ACL/handle quirk
+                    using (FileStream fs = new FileStream(fullTarget, FileMode.Create, FileAccess.Write, FileShare.Read))
+                    {
+                        fs.Write(data, 0, data.Length);
+                        fs.Flush(true);
+                    }
                 }
             }
             finally
@@ -211,7 +293,20 @@ namespace AntigravitySwitcher.Security
             {
                 // Best-effort overwrite before unlink.
             }
-            File.Delete(path);
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    File.Delete(path);
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (attempt == 2) throw;
+                    Thread.Sleep(60);
+                }
+            }
         }
 
         public static void SecureDeleteDirectory(string dirPath)

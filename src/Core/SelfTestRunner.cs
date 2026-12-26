@@ -30,6 +30,10 @@ namespace AntigravitySwitcher.Core
             RunTest(sb, ref passed, ref failed, "Antigravity Desktop target isolation (never touches legacy gemini:antigravity)", TestDesktopCliSeparation);
             RunTest(sb, ref passed, ref failed, "Multi-agent isolation across Antigravity, Codex & Qoder + upcoming slots", TestMultiAgentProviderSwitching);
             RunTest(sb, ref passed, ref failed, "Notes, drag-reorder, remove safety & settings persistence", TestManagementAndSettings);
+            RunTest(sb, ref passed, ref failed, "Encrypted vault backup (.agybackup) export/import, wrong-passphrase & tamper rejection", TestEncryptedBackupRoundTrip);
+            RunTest(sb, ref passed, ref failed, "Usage cache persistence across controller restarts & non-secret storage", TestUsageCachePersistence);
+            RunTest(sb, ref passed, ref failed, "Smart Switch (FindBestAvailableAccount) selects highest remaining quota & MoveAccountByOffset", TestSmartSwitchAndOffsetReorder);
+            RunTest(sb, ref passed, ref failed, "Thread-safe concurrent GetSnapshot/mutations & UpdateChecker SemVer comparison", TestConcurrencyAndSemVer);
 
             sb.AppendFormat("SUMMARY: {0} passed, {1} failed", passed, failed);
             sb.AppendLine();
@@ -83,6 +87,24 @@ namespace AntigravitySwitcher.Core
                 "{{\"auth_mode\":\"chatgpt\",\"OPENAI_API_KEY\":null,\"tokens\":{{\"id_token\":\"{0}\",\"access_token\":\"{1}\",\"refresh_token\":\"rt_1\",\"account_id\":\"{2}\"}},\"last_refresh\":\"2026-12-23T00:00:00Z\"}}",
                 jwt, accessTok, accountId);
             return new UTF8Encoding(false).GetBytes(json);
+        }
+
+        private static UsageSnapshot MakeQuotaUsage(int fiveHourPct, int weeklyPct)
+        {
+            UsageSnapshot u = new UsageSnapshot
+            {
+                Status = "ok",
+                FetchedAtUtc = DateTimeOffset.UtcNow
+            };
+            QuotaGroup g = new QuotaGroup
+            {
+                Name = "Gemini Models",
+                ShortName = "Gemini",
+                FiveHour = new QuotaBucket { Id = "g-5h", Window = "5h", RemainingFraction = fiveHourPct / 100.0 },
+                Weekly = new QuotaBucket { Id = "g-wk", Window = "weekly", RemainingFraction = weeklyPct / 100.0 }
+            };
+            u.Groups.Add(g);
+            return u;
         }
 
         private static void TestDpapiVault()
@@ -173,7 +195,6 @@ namespace AntigravitySwitcher.Core
             string dir = CreateTempDir();
             try
             {
-                // Create synthetic Local State with DPAPI-wrapped 32-byte AES key (exact Chromium/Electron format)
                 byte[] aesKey = new byte[32];
                 for (int i = 0; i < 32; i++) aesKey[i] = (byte)(i + 7);
                 byte[] dpapiProtected = ProtectedData.Protect(aesKey, null, DataProtectionScope.CurrentUser);
@@ -210,24 +231,25 @@ namespace AntigravitySwitcher.Core
                 agy.SetLive(MakeUnifiedCred("first@gmail.com", "acc-v1", "ref-v1", "w1", true));
 
                 SecureVault vault = new SecureVault(dir);
-                SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null));
+                using (SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null), false))
+                {
+                    AccountProfile a1 = ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    string f2 = Path.Combine(dir, "second.json");
+                    File.WriteAllBytes(f2, MakeUnifiedCred("second@gmail.com", "acc-2", "ref-2", "w2", true));
+                    AccountProfile a2 = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
 
-                AccountProfile a1 = ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
-                string f2 = Path.Combine(dir, "second.json");
-                File.WriteAllBytes(f2, MakeUnifiedCred("second@gmail.com", "acc-2", "ref-2", "w2", true));
-                AccountProfile a2 = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
+                    agy.OnCloseMutateLive = MakeUnifiedCred("first@gmail.com", "acc-v2-refreshed", "ref-v2-refreshed", "w1", true);
 
-                agy.OnCloseMutateLive = MakeUnifiedCred("first@gmail.com", "acc-v2-refreshed", "ref-v2-refreshed", "w1", true);
+                    SwitchOutcome outcome = ctrl.SwitchAccountAsync(a2.Id, CancellationToken.None).GetAwaiter().GetResult();
+                    if (!outcome.Succeeded || !outcome.DesktopRestarted) throw new Exception("Switch failed: " + outcome.Message);
 
-                SwitchOutcome outcome = ctrl.SwitchAccountAsync(a2.Id, CancellationToken.None).GetAwaiter().GetResult();
-                if (!outcome.Succeeded || !outcome.DesktopRestarted) throw new Exception("Switch failed: " + outcome.Message);
+                    string seq = string.Join(" -> ", trace.ToArray());
+                    if (seq != "close -> write:second@gmail.com -> launch") throw new Exception("Wrong switch order: " + seq);
 
-                string seq = string.Join(" -> ", trace.ToArray());
-                if (seq != "close -> write:second@gmail.com -> launch") throw new Exception("Wrong switch order: " + seq);
-
-                byte[] syncedA1 = vault.LoadCredentialBytes(a1.Id);
-                if (!Encoding.UTF8.GetString(syncedA1).Contains("acc-v2-refreshed"))
-                    throw new Exception("Refreshed outgoing token was not synced back after Desktop close.");
+                    byte[] syncedA1 = vault.LoadCredentialBytes(a1.Id);
+                    if (!Encoding.UTF8.GetString(syncedA1).Contains("acc-v2-refreshed"))
+                        throw new Exception("Refreshed outgoing token was not synced back after Desktop close.");
+                }
             }
             finally { SecureVault.SecureDeleteDirectory(dir); }
         }
@@ -239,25 +261,26 @@ namespace AntigravitySwitcher.Core
             {
                 MockProvider agy = new MockProvider("antigravity-desktop", "Antigravity Desktop", "Antigravity", new List<string>());
                 SecureVault vault = new SecureVault(dir);
-                SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null));
+                using (SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null), false))
+                {
+                    agy.SetLive(MakeUnifiedCred("a@gmail.com", "a1", "ar1", "w", true));
+                    ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
 
-                agy.SetLive(MakeUnifiedCred("a@gmail.com", "a1", "ar1", "w", true));
-                ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    string f2 = Path.Combine(dir, "b.json");
+                    File.WriteAllBytes(f2, MakeUnifiedCred("b@gmail.com", "b1", "br1", "w", true));
+                    AccountProfile b = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
 
-                string f2 = Path.Combine(dir, "b.json");
-                File.WriteAllBytes(f2, MakeUnifiedCred("b@gmail.com", "b1", "br1", "w", true));
-                AccountProfile b = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
+                    agy.SetLive(MakeUnifiedCred("c@gmail.com", "c1", "cr1", "w", true));
+                    if (ctrl.SwitchAccountAsync(b.Id, CancellationToken.None).GetAwaiter().GetResult().Succeeded)
+                        throw new Exception("Unregistered live account guard failed.");
 
-                agy.SetLive(MakeUnifiedCred("c@gmail.com", "c1", "cr1", "w", true));
-                if (ctrl.SwitchAccountAsync(b.Id, CancellationToken.None).GetAwaiter().GetResult().Succeeded)
-                    throw new Exception("Unregistered live account guard failed.");
-
-                agy.SetLive(MakeUnifiedCred("a@gmail.com", "a1", "ar1", "w", true));
-                agy.FailNextWriteAfterSwap = true;
-                if (ctrl.SwitchAccountAsync(b.Id, CancellationToken.None).GetAwaiter().GetResult().Succeeded)
-                    throw new Exception("Expected simulated write failure to fail.");
-                ParsedCredential restored = AntigravityUnifiedCredential.ParseAndValidate(agy.ReadActiveCredentialBytes(), true);
-                if (restored.CanonicalEmail != "a@gmail.com") throw new Exception("Rollback failed.");
+                    agy.SetLive(MakeUnifiedCred("a@gmail.com", "a1", "ar1", "w", true));
+                    agy.FailNextWriteAfterSwap = true;
+                    if (ctrl.SwitchAccountAsync(b.Id, CancellationToken.None).GetAwaiter().GetResult().Succeeded)
+                        throw new Exception("Expected simulated write failure to fail.");
+                    ParsedCredential restored = AntigravityUnifiedCredential.ParseAndValidate(agy.ReadActiveCredentialBytes(), true);
+                    if (restored.CanonicalEmail != "a@gmail.com") throw new Exception("Rollback failed.");
+                }
             }
             finally { SecureVault.SecureDeleteDirectory(dir); }
         }
@@ -292,20 +315,22 @@ namespace AntigravitySwitcher.Core
                 codex.SetLive(MakeUnifiedCred("codex@openai.com", "t2", "r2", "w", true));
                 qoder.SetLive(MakeUnifiedCred("qoder@qoder.ai", "t3", "r3", "w", true));
 
-                SwitcherController ctrl = new SwitcherController(new SecureVault(dir), reg);
-                ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
+                using (SwitcherController ctrl = new SwitcherController(new SecureVault(dir), reg, false))
+                {
+                    ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
 
-                ctrl.SelectProvider("codex-desktop");
-                ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    ctrl.SelectProvider("codex-desktop");
+                    ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
 
-                ctrl.SelectProvider("qoder-desktop");
-                ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    ctrl.SelectProvider("qoder-desktop");
+                    ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
 
-                SwitcherSnapshot snap = ctrl.GetSnapshot();
-                if (snap.ActiveProviderId != "qoder-desktop" || snap.Accounts.Count != 1 || snap.Accounts[0].Profile.Email != "qoder@qoder.ai")
-                    throw new Exception("Qoder provider account isolation failed.");
-                if (snap.AllAccounts.Count != 3)
-                    throw new Exception("Expected 3 total accounts across all 3 providers.");
+                    SwitcherSnapshot snap = ctrl.GetSnapshot();
+                    if (snap.ActiveProviderId != "qoder-desktop" || snap.Accounts.Count != 1 || snap.Accounts[0].Profile.Email != "qoder@qoder.ai")
+                        throw new Exception("Qoder provider account isolation failed.");
+                    if (snap.AllAccounts.Count != 3)
+                        throw new Exception("Expected 3 total accounts across all 3 providers.");
+                }
             }
             finally { SecureVault.SecureDeleteDirectory(dir); }
         }
@@ -317,33 +342,215 @@ namespace AntigravitySwitcher.Core
             {
                 MockProvider agy = new MockProvider("antigravity-desktop", "Antigravity Desktop", "Antigravity", new List<string>());
                 SecureVault vault = new SecureVault(dir);
-                SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null));
+                using (SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null), false))
+                {
+                    string f1 = Path.Combine(dir, "1.json");
+                    string f2 = Path.Combine(dir, "2.json");
+                    File.WriteAllBytes(f1, MakeUnifiedCred("one@gmail.com", "t1", "r1", "w", true));
+                    File.WriteAllBytes(f2, MakeUnifiedCred("two@gmail.com", "t2", "r2", "w", true));
+                    AccountProfile a1 = ctrl.ImportTokenFileAsync(f1, CancellationToken.None).GetAwaiter().GetResult();
+                    AccountProfile a2 = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
 
-                string f1 = Path.Combine(dir, "1.json");
-                string f2 = Path.Combine(dir, "2.json");
-                File.WriteAllBytes(f1, MakeUnifiedCred("one@gmail.com", "t1", "r1", "w", true));
-                File.WriteAllBytes(f2, MakeUnifiedCred("two@gmail.com", "t2", "r2", "w", true));
-                AccountProfile a1 = ctrl.ImportTokenFileAsync(f1, CancellationToken.None).GetAwaiter().GetResult();
-                AccountProfile a2 = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
+                    ctrl.SetAccountNote(a1.Id, "Work Ultra");
+                    ctrl.MoveAccount(a2.Id, a1.Id);
+                    ctrl.UpdateSettings(s => { s.Theme = "dark"; s.StatusBarUsageWindow = "weekly"; s.ConfirmBeforeSwitch = true; });
+                }
 
-                ctrl.SetAccountNote(a1.Id, "Work Ultra");
-                ctrl.MoveAccount(a2.Id, a1.Id);
-                ctrl.UpdateSettings(s => { s.Theme = "dark"; s.StatusBarUsageWindow = "weekly"; s.ConfirmBeforeSwitch = true; });
+                using (SwitcherController reloaded = new SwitcherController(new SecureVault(dir), MakeRegistry(agy, null, null), false))
+                {
+                    SwitcherSnapshot snap = reloaded.GetSnapshot();
+                    if (snap.Accounts.Count != 2 || snap.Accounts[0].Profile.Email != "two@gmail.com")
+                        throw new Exception("Drag-reorder persistence failed.");
+                    if (snap.Accounts[1].Profile.Note != "Work Ultra")
+                        throw new Exception("Note persistence failed.");
+                    if (snap.Settings.Theme != "dark" || snap.Settings.StatusBarUsageWindow != "weekly" || !snap.Settings.ConfirmBeforeSwitch)
+                        throw new Exception("Settings persistence failed.");
 
-                SwitcherController reloaded = new SwitcherController(new SecureVault(dir), MakeRegistry(agy, null, null));
-                SwitcherSnapshot snap = reloaded.GetSnapshot();
-                if (snap.Accounts.Count != 2 || snap.Accounts[0].Profile.Email != "two@gmail.com")
-                    throw new Exception("Drag-reorder persistence failed.");
-                if (snap.Accounts[1].Profile.Note != "Work Ultra")
-                    throw new Exception("Note persistence failed.");
-                if (snap.Settings.Theme != "dark" || snap.Settings.StatusBarUsageWindow != "weekly" || !snap.Settings.ConfirmBeforeSwitch)
-                    throw new Exception("Settings persistence failed.");
+                    string indexRaw = File.ReadAllText(vault.IndexPath);
+                    if (indexRaw.Contains("access_token")) throw new Exception("Secret token leaked into profiles.json!");
 
-                string indexRaw = File.ReadAllText(vault.IndexPath);
-                if (indexRaw.Contains("access_token")) throw new Exception("Secret token leaked into profiles.json!");
+                    reloaded.RemoveAccount(snap.Accounts[1].Profile.Id);
+                    if (reloaded.GetSnapshot().Accounts.Count != 1) throw new Exception("Account removal failed.");
+                }
+            }
+            finally { SecureVault.SecureDeleteDirectory(dir); }
+        }
 
-                reloaded.RemoveAccount(a1.Id);
-                if (reloaded.GetSnapshot().Accounts.Count != 1) throw new Exception("Account removal failed.");
+        private static void TestEncryptedBackupRoundTrip()
+        {
+            string srcDir = CreateTempDir();
+            string dstDir = CreateTempDir();
+            try
+            {
+                MockProvider agy = new MockProvider("antigravity-desktop", "Antigravity Desktop", "Antigravity", new List<string>());
+                string backupPath = Path.Combine(srcDir, "vault.agybackup");
+
+                using (SwitcherController src = new SwitcherController(new SecureVault(srcDir), MakeRegistry(agy, null, null), false))
+                {
+                    string f1 = Path.Combine(srcDir, "u1.json");
+                    string f2 = Path.Combine(srcDir, "u2.json");
+                    File.WriteAllBytes(f1, MakeUnifiedCred("backup1@gmail.com", "tok-b1", "ref-b1", "wb1", true));
+                    File.WriteAllBytes(f2, MakeUnifiedCred("backup2@gmail.com", "tok-b2", "ref-b2", "wb2", true));
+                    AccountProfile a1 = src.ImportTokenFileAsync(f1, CancellationToken.None).GetAwaiter().GetResult();
+                    src.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
+                    src.SetAccountNote(a1.Id, "Primary Backup");
+
+                    int exported = src.ExportEncryptedBackup(backupPath, "SuperSecretPass!2026");
+                    if (exported != 2) throw new Exception("Expected 2 exported accounts.");
+                }
+
+                // Verify backup file is encrypted (no plaintext emails or tokens)
+                string rawText = Encoding.UTF8.GetString(File.ReadAllBytes(backupPath));
+                if (rawText.Contains("backup1@gmail.com") || rawText.Contains("tok-b1"))
+                    throw new Exception("Encrypted backup leaked plaintext data!");
+
+                // Wrong passphrase must throw CryptographicException
+                bool wrongPassRejected = false;
+                try { VaultBackupService.ImportEncryptedBackup(backupPath, "WrongPassphrase123"); }
+                catch (CryptographicException) { wrongPassRejected = true; }
+                if (!wrongPassRejected) throw new Exception("Wrong passphrase was not rejected.");
+
+                // Restore into fresh vault
+                using (SwitcherController dst = new SwitcherController(new SecureVault(dstDir), MakeRegistry(agy, null, null), false))
+                {
+                    int restored = dst.ImportEncryptedBackup(backupPath, "SuperSecretPass!2026");
+                    if (restored != 2) throw new Exception("Expected 2 restored accounts.");
+                    SwitcherSnapshot snap = dst.GetSnapshot();
+                    if (snap.Accounts.Count != 2) throw new Exception("Restored vault account count mismatch.");
+                    bool foundNote = false;
+                    foreach (AccountRowView row in snap.Accounts)
+                    {
+                        if (row.Profile.Email == "backup1@gmail.com" && row.Profile.Note == "Primary Backup") foundNote = true;
+                    }
+                    if (!foundNote) throw new Exception("Restored account note was lost.");
+                }
+
+                // Tampering single byte in ciphertext must fail HMAC check
+                byte[] tampered = File.ReadAllBytes(backupPath);
+                tampered[42] ^= 0x5A;
+                File.WriteAllBytes(backupPath, tampered);
+                bool tamperRejected = false;
+                try { VaultBackupService.ImportEncryptedBackup(backupPath, "SuperSecretPass!2026"); }
+                catch (CryptographicException) { tamperRejected = true; }
+                if (!tamperRejected) throw new Exception("Tampered .agybackup file was not rejected by HMAC.");
+            }
+            finally
+            {
+                SecureVault.SecureDeleteDirectory(srcDir);
+                SecureVault.SecureDeleteDirectory(dstDir);
+            }
+        }
+
+        private static void TestUsageCachePersistence()
+        {
+            string dir = CreateTempDir();
+            try
+            {
+                MockProvider agy = new MockProvider("antigravity-desktop", "Antigravity Desktop", "Antigravity", new List<string>());
+                agy.OnFetchUsage = delegate(byte[] raw, string key) { return MakeQuotaUsage(84, 71); };
+
+                SecureVault vault = new SecureVault(dir);
+                using (SwitcherController ctrl = new SwitcherController(vault, MakeRegistry(agy, null, null), false))
+                {
+                    string f1 = Path.Combine(dir, "c1.json");
+                    File.WriteAllBytes(f1, MakeUnifiedCred("cache@gmail.com", "secret-tok-xyz", "ref-xyz", "w", true));
+                    ctrl.ImportTokenFileAsync(f1, CancellationToken.None).GetAwaiter().GetResult();
+                    ctrl.RefreshUsageAllAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+                }
+
+                if (!File.Exists(vault.UsageCachePath)) throw new Exception("usage-cache.json was not written.");
+                string cacheRaw = File.ReadAllText(vault.UsageCachePath);
+                if (cacheRaw.Contains("secret-tok-xyz")) throw new Exception("Secret leaked into usage-cache.json!");
+
+                // Reload fresh controller — cached usage should appear immediately before any network call
+                using (SwitcherController reloaded = new SwitcherController(new SecureVault(dir), MakeRegistry(agy, null, null), false))
+                {
+                    SwitcherSnapshot snap = reloaded.GetSnapshot();
+                    if (snap.Accounts.Count != 1 || snap.Accounts[0].Usage == null || snap.Accounts[0].Usage.Groups.Count != 1)
+                        throw new Exception("Cached usage was not loaded on startup.");
+                    if (snap.Accounts[0].Usage.Groups[0].FiveHour.RemainingPercent != 84)
+                        throw new Exception("Cached 5h percentage mismatch.");
+                }
+            }
+            finally { SecureVault.SecureDeleteDirectory(dir); }
+        }
+
+        private static void TestSmartSwitchAndOffsetReorder()
+        {
+            string dir = CreateTempDir();
+            try
+            {
+                MockProvider agy = new MockProvider("antigravity-desktop", "Antigravity Desktop", "Antigravity", new List<string>());
+                agy.SetLive(MakeUnifiedCred("low@gmail.com", "t1", "r1", "w", true));
+                agy.OnFetchUsage = delegate(byte[] raw, string key)
+                {
+                    if (key == "low@gmail.com") return MakeQuotaUsage(12, 20);
+                    if (key == "mid@gmail.com") return MakeQuotaUsage(55, 60);
+                    return MakeQuotaUsage(96, 88);
+                };
+
+                using (SwitcherController ctrl = new SwitcherController(new SecureVault(dir), MakeRegistry(agy, null, null), false))
+                {
+                    AccountProfile aLow = ctrl.RegisterCurrentAccountAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    string f2 = Path.Combine(dir, "mid.json");
+                    string f3 = Path.Combine(dir, "high.json");
+                    File.WriteAllBytes(f2, MakeUnifiedCred("mid@gmail.com", "t2", "r2", "w", true));
+                    File.WriteAllBytes(f3, MakeUnifiedCred("high@gmail.com", "t3", "r3", "w", true));
+                    AccountProfile aMid = ctrl.ImportTokenFileAsync(f2, CancellationToken.None).GetAwaiter().GetResult();
+                    AccountProfile aHigh = ctrl.ImportTokenFileAsync(f3, CancellationToken.None).GetAwaiter().GetResult();
+
+                    ctrl.RefreshUsageAllAsync(true, CancellationToken.None).GetAwaiter().GetResult();
+
+                    AccountRowView best = ctrl.FindBestAvailableAccount("antigravity-desktop");
+                    if (best == null || best.Profile.Email != "high@gmail.com")
+                        throw new Exception("Smart Switch did not select highest-quota account (96%).");
+
+                    ctrl.MoveAccountByOffset(aHigh.Id, -1);
+                    SwitcherSnapshot afterMove = ctrl.GetSnapshot();
+                    if (afterMove.Accounts[1].Profile.Id != aHigh.Id || afterMove.Accounts[2].Profile.Id != aMid.Id)
+                        throw new Exception("MoveAccountByOffset(-1) did not move account up by 1.");
+
+                    if (aLow == null) throw new Exception("Unexpected null active profile.");
+                }
+            }
+            finally { SecureVault.SecureDeleteDirectory(dir); }
+        }
+
+        private static void TestConcurrencyAndSemVer()
+        {
+            if (UpdateChecker.CompareSemVer("1.2.0", "1.1.0") <= 0) throw new Exception("SemVer 1.2.0 > 1.1.0 failed.");
+            if (UpdateChecker.CompareSemVer("v1.1.0", "1.1.0") != 0) throw new Exception("SemVer equality failed.");
+            if (UpdateChecker.CompareSemVer("1.0.9", "1.1.0") >= 0) throw new Exception("SemVer 1.0.9 < 1.1.0 failed.");
+
+            string dir = CreateTempDir();
+            try
+            {
+                MockProvider agy = new MockProvider("antigravity-desktop", "Antigravity Desktop", "Antigravity", new List<string>());
+                using (SwitcherController ctrl = new SwitcherController(new SecureVault(dir), MakeRegistry(agy, null, null), false))
+                {
+                    string f1 = Path.Combine(dir, "t1.json");
+                    File.WriteAllBytes(f1, MakeUnifiedCred("thread@gmail.com", "tt1", "rr1", "w", true));
+                    AccountProfile a1 = ctrl.ImportTokenFileAsync(f1, CancellationToken.None).GetAwaiter().GetResult();
+
+                    List<Task> workers = new List<Task>();
+                    for (int t = 0; t < 4; t++)
+                    {
+                        int workerId = t;
+                        workers.Add(Task.Run(delegate
+                        {
+                            for (int i = 0; i < 25; i++)
+                            {
+                                SwitcherSnapshot s = ctrl.GetSnapshot();
+                                if (s.Accounts == null) throw new Exception("Null snapshot accounts.");
+                                if (workerId == 0 && (i % 5 == 0))
+                                {
+                                    ctrl.SetAccountNote(a1.Id, "Note-" + i);
+                                }
+                            }
+                        }));
+                    }
+                    Task.WaitAll(workers.ToArray());
+                }
             }
             finally { SecureVault.SecureDeleteDirectory(dir); }
         }
@@ -373,6 +580,7 @@ namespace AntigravitySwitcher.Core
             private byte[] _live;
             public byte[] OnCloseMutateLive;
             public bool FailNextWriteAfterSwap;
+            public Func<byte[], string, UsageSnapshot> OnFetchUsage;
 
             public MockProvider(string id, string display, string shortName, List<string> trace)
             {
@@ -389,6 +597,7 @@ namespace AntigravitySwitcher.Core
             public bool SupportsCliIsolation { get { return _id == "antigravity-desktop"; } }
             public bool RequiresLiveSessionForLogin { get { return _id == "qoder-desktop"; } }
             public string TargetCredentialName { get { return _id + ":target"; } }
+            public string WatchFilePath { get { return string.Empty; } }
 
             public ProviderEnvironmentStatus DetectEnvironment()
             {
@@ -422,7 +631,11 @@ namespace AntigravitySwitcher.Core
             }
             public void LaunchDesktopApp() { _trace.Add("launch"); }
             public Task<byte[]> LoginNewAccountAsync(CancellationToken ct, Action<string> onLoginUrl, Action<string> onStatus) { throw new NotImplementedException(); }
-            public Task<UsageSnapshot> FetchUsageAsync(byte[] rawCredentialBytes, string expectedIdentityKey, CancellationToken ct, Action<byte[]> onRefreshedCredential) { return Task.FromResult(new UsageSnapshot()); }
+            public Task<UsageSnapshot> FetchUsageAsync(byte[] rawCredentialBytes, string expectedIdentityKey, CancellationToken ct, Action<byte[]> onRefreshedCredential)
+            {
+                if (OnFetchUsage != null) return Task.FromResult(OnFetchUsage(rawCredentialBytes, expectedIdentityKey));
+                return Task.FromResult(new UsageSnapshot());
+            }
         }
     }
 }

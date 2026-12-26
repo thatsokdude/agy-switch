@@ -33,6 +33,7 @@ namespace AntigravitySwitcher.Providers
         public bool SupportsCliIsolation { get { return false; } }
         public bool RequiresLiveSessionForLogin { get { return false; } }
         public string TargetCredentialName { get { return string.Empty; } }
+        public string WatchFilePath { get { return string.Empty; } }
 
         public ProviderEnvironmentStatus DetectEnvironment()
         {

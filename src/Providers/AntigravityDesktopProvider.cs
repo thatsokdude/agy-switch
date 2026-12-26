@@ -31,7 +31,6 @@ namespace AntigravitySwitcher.Providers
         private readonly AntigravityDesktopController _desktop;
         private readonly string _cliOverride;
 
-        private string _cachedCliVersion;
         private bool? _hasLoginSubcommand;
         private bool? _hasUsageSubcommand;
 
@@ -56,6 +55,7 @@ namespace AntigravitySwitcher.Providers
         public bool SupportsCliIsolation { get { return true; } }
         public bool RequiresLiveSessionForLogin { get { return false; } }
         public string TargetCredentialName { get { return AntigravityUnifiedCredential.UnifiedWindowsTargetName; } }
+        public string WatchFilePath { get { return string.Empty; } }
 
         public ProviderEnvironmentStatus DetectEnvironment()
         {
@@ -78,14 +78,11 @@ namespace AntigravitySwitcher.Providers
             status.CliInstalled = !string.IsNullOrEmpty(cliExe);
             if (status.CliInstalled)
             {
-                if (_cachedCliVersion == null)
-                {
-                    _cachedCliVersion = TryGetCliVersion(cliExe);
-                }
-                status.CliVersion = _cachedCliVersion;
-                EnsureCliCapabilitiesCached(cliExe);
-                status.SupportsBrowserLogin = _hasLoginSubcommand == true;
-                status.SupportsUsageQuery = _hasUsageSubcommand == true;
+                // Avoid spawning slow agy.exe --version / --help subprocesses during fast environment detection;
+                // capabilities are lazily verified off the UI thread in LoginNewAccountAsync / FetchUsageAsync.
+                status.CliVersion = string.Empty;
+                status.SupportsBrowserLogin = _hasLoginSubcommand ?? true;
+                status.SupportsUsageQuery = _hasUsageSubcommand ?? true;
             }
 
             status.CliIsolatedFromDesktop = CliIsolationManager.IsCliIsolated();
@@ -519,16 +516,6 @@ namespace AntigravitySwitcher.Providers
                 catch { }
             }
             return string.Empty;
-        }
-
-        private static string TryGetCliVersion(string cliExe)
-        {
-            string stdOut;
-            string stdErr;
-            RunQuickProcess(cliExe, "--version", 5000, out stdOut, out stdErr);
-            string combined = ((stdOut ?? string.Empty) + " " + (stdErr ?? string.Empty)).Trim();
-            Match m = Regex.Match(combined, @"\b(\d+\.\d+\.\d+)\b");
-            return m.Success ? m.Groups[1].Value : string.Empty;
         }
 
         private void EnsureCliCapabilitiesCached(string cliExe)

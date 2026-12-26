@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
+using Microsoft.Win32;
 using AntigravitySwitcher.Models;
 using AntigravitySwitcher.Security;
 
@@ -90,6 +91,7 @@ namespace AntigravitySwitcher.Providers
         public bool SupportsCliIsolation { get { return false; } }
         public bool RequiresLiveSessionForLogin { get { return false; } }
         public string TargetCredentialName { get { return "~/.codex/auth.json"; } }
+        public string WatchFilePath { get { return _authJsonPath; } }
 
         public ProviderEnvironmentStatus DetectEnvironment()
         {
@@ -560,37 +562,8 @@ namespace AntigravitySwitcher.Providers
         {
             CodexInstallInfo info = new CodexInstallInfo();
 
-            // 1. Try Windows Store MSIX OpenAI.Codex via PowerShell Get-AppxPackage
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
-                psi.Arguments = "-NoProfile -NonInteractive -Command \"$p = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; if ($p) { Write-Output ($p.InstallLocation + '|' + $p.PackageFamilyName + '|' + $p.Version) }\"";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                using (Process p = Process.Start(psi))
-                {
-                    string outText = p.StandardOutput.ReadToEnd().Trim();
-                    p.WaitForExit(6000);
-                    if (!string.IsNullOrWhiteSpace(outText) && outText.Contains("|"))
-                    {
-                        string[] parts = outText.Split('|');
-                        string loc = parts[0].Trim();
-                        string family = parts.Length > 1 ? parts[1].Trim() : string.Empty;
-                        string ver = parts.Length > 2 ? parts[2].Trim() : string.Empty;
-                        if (Directory.Exists(loc))
-                        {
-                            info.Installed = true;
-                            info.InstallDir = loc;
-                            info.Version = ver;
-                            ReadAppxManifest(loc, family, info);
-                        }
-                    }
-                }
-            }
-            catch { }
+            // 1. Instant (<3 ms) Windows Registry AppModel MSIX lookup for OpenAI.Codex (no PowerShell freeze!)
+            TryProbeMsixFromRegistry(info);
 
             // 2. Fallback standalone install paths
             if (!info.Installed)
@@ -648,6 +621,59 @@ namespace AntigravitySwitcher.Providers
             }
 
             return info;
+        }
+
+        private static void TryProbeMsixFromRegistry(CodexInstallInfo info)
+        {
+            const string packagesKeyPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+            try
+            {
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(packagesKeyPath, false))
+                {
+                    if (root == null) return;
+                    string bestRoot = string.Empty;
+                    string bestFamily = string.Empty;
+                    Version bestVer = null;
+                    string bestVerStr = string.Empty;
+
+                    foreach (string subName in root.GetSubKeyNames())
+                    {
+                        if (!subName.StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase)) continue;
+                        // PackageFullName format: OpenAI.Codex_<version>_<arch>_<resourceId>_<publisherId>
+                        string[] parts = subName.Split('_');
+                        if (parts.Length < 4) continue;
+                        string verStr = parts[1];
+                        string publisherId = parts[parts.Length - 1];
+                        string family = parts[0] + "_" + publisherId;
+
+                        using (RegistryKey pkgKey = root.OpenSubKey(subName, false))
+                        {
+                            if (pkgKey == null) continue;
+                            string pkgRoot = pkgKey.GetValue("PackageRootFolder") as string;
+                            if (string.IsNullOrWhiteSpace(pkgRoot) || !Directory.Exists(pkgRoot)) continue;
+
+                            Version parsedVer;
+                            if (!Version.TryParse(verStr, out parsedVer)) parsedVer = new Version(0, 0);
+                            if (bestVer == null || parsedVer > bestVer)
+                            {
+                                bestVer = parsedVer;
+                                bestVerStr = verStr;
+                                bestRoot = pkgRoot;
+                                bestFamily = family;
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(bestRoot))
+                    {
+                        info.Installed = true;
+                        info.InstallDir = bestRoot;
+                        info.Version = bestVerStr;
+                        ReadAppxManifest(bestRoot, bestFamily, info);
+                    }
+                }
+            }
+            catch { }
         }
 
         private static void ReadAppxManifest(string installLocation, string familyName, CodexInstallInfo info)

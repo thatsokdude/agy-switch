@@ -1,9 +1,12 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 using AntigravitySwitcher.Core;
 using AntigravitySwitcher.Models;
 using AntigravitySwitcher.Providers;
@@ -71,10 +74,45 @@ namespace AntigravitySwitcher
 
         private static int RunGuiApplication(bool startBackground, EventWaitHandle activateEvent)
         {
+            SecureVault vault = new SecureVault(null);
+            AppLogger.Initialize(vault.DataHome);
+            AppLogger.Info("Startup", "AGY Switch v" + UpdateChecker.CurrentVersion + " starting (background=" + startBackground + ")");
+
+            // Clean up any orphaned temp folders from previous interrupted sessions off the UI thread
+            Task.Run(delegate { vault.CleanupOrphanedTempFolders(); });
+
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                Exception ex = e.ExceptionObject as Exception;
+                AppLogger.Error("Fatal", "Unhandled AppDomain exception (terminating=" + e.IsTerminating + ")", ex);
+            };
+
+            TaskScheduler.UnobservedTaskException += delegate(object sender, UnobservedTaskExceptionEventArgs e)
+            {
+                AppLogger.Warn("Task", "Observed background task exception: " + (e.Exception != null ? e.Exception.Message : "unknown"));
+                e.SetObserved();
+            };
+
             Application app = new Application();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-            SecureVault vault = new SecureVault(null);
+            app.DispatcherUnhandledException += delegate(object sender, DispatcherUnhandledExceptionEventArgs e)
+            {
+                AppLogger.Error("UI", "Unhandled UI dispatcher exception", e.Exception);
+                try
+                {
+                    MessageBox.Show(
+                        "AGY Switch encountered an unexpected error and recovered safely:\n\n" +
+                        (e.Exception != null ? e.Exception.Message : "Unknown error") +
+                        "\n\nDetails were saved to the diagnostic log.",
+                        "AGY Switch",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+                catch { }
+                e.Handled = true;
+            };
+
             ProviderRegistry registry = ProviderRegistry.CreateDefault();
             SwitcherController controller = new SwitcherController(vault, registry);
 
@@ -104,6 +142,7 @@ namespace AntigravitySwitcher
                     {
                         if (window != null) window.CloseForExit();
                         if (tray != null) tray.Dispose();
+                        controller.Dispose();
                         app.Shutdown(0);
                     }));
                 });
@@ -142,21 +181,32 @@ namespace AntigravitySwitcher
 
             int exitCode = app.Run();
             tray.Dispose();
+            controller.Dispose();
+            AppLogger.Info("Shutdown", "AGY Switch exited cleanly (code=" + exitCode + ")");
             return exitCode;
         }
 
         private static string RunReadOnlyDiagnostics()
         {
+            Stopwatch totalSw = Stopwatch.StartNew();
+            SecureVault vault = new SecureVault(null);
+            AppLogger.Initialize(vault.DataHome);
+
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("AGY Switch - Multi-Agent Read-Only Diagnostics");
-            sb.AppendLine("==============================================");
+            sb.AppendLine("AGY Switch v" + UpdateChecker.CurrentVersion + " - Multi-Agent Read-Only Diagnostics");
+            sb.AppendLine("=====================================================");
+            sb.AppendLine("Vault directory:          " + vault.DataHome);
+            sb.AppendLine("Diagnostic log path:      " + AppLogger.LogFilePath);
 
             ProviderRegistry registry = ProviderRegistry.CreateDefault();
             foreach (IAgentProvider p in registry.Implemented)
             {
+                Stopwatch pSw = Stopwatch.StartNew();
                 ProviderEnvironmentStatus env = p.DetectEnvironment();
+                pSw.Stop();
+
                 sb.AppendLine();
-                sb.AppendLine("[" + p.DisplayName + "]");
+                sb.AppendLine("[" + p.DisplayName + "] (probed in " + pSw.ElapsedMilliseconds + " ms)");
                 sb.AppendLine("  Target credential:      " + p.TargetCredentialName);
                 sb.AppendLine("  Desktop App installed:  " + env.DesktopAppInstalled);
                 sb.AppendLine("  Desktop App version:    " + env.DesktopAppVersion);
@@ -179,7 +229,9 @@ namespace AntigravitySwitcher
                 }
             }
 
+            totalSw.Stop();
             sb.AppendLine();
+            sb.AppendLine("Total probe time:         " + totalSw.ElapsedMilliseconds + " ms");
             sb.AppendLine("DIAGNOSTICS: PASS (strictly read-only; no credentials modified)");
             return sb.ToString();
         }

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -22,9 +23,12 @@ using AntigravitySwitcher.Providers;
 namespace AntigravitySwitcher.UI
 {
     /// <summary>
-    /// Compact 420px Windows 11 Fluent WPF UI modeled directly after Codex-Account-Switcher,
-    /// extended cleanly with a 3-way Desktop App segmented switcher (Antigravity · Codex · Qoder)
-    /// and the embedded iOS Liquid Glass cat-paw icon.
+    /// Compact 420px Windows 11 Fluent WPF UI for Antigravity, Codex, and Qoder Desktop:
+    /// - Instant Smart Switch ("Best Quota") button
+    /// - Zero-flicker search/filter bar & full keyboard shortcuts (Ctrl+1/2/3, Ctrl+F, Ctrl+R, Ctrl+N, Ctrl+,, Esc)
+    /// - Right-click context menu on every account row
+    /// - Themed Dark/Light Fluent ComboBoxes, ContextMenus, and slim ScrollBar
+    /// - Built-in AES-256 encrypted vault backup/restore (.agybackup) & GitHub Releases update checker
     /// </summary>
     public sealed class MainWindow : Window
     {
@@ -36,7 +40,9 @@ namespace AntigravitySwitcher.UI
             Settings,
             EditNote,
             ConfirmSwitch,
-            ConfirmRemove
+            ConfirmRemove,
+            BackupExport,
+            BackupRestore
         }
 
         private readonly SwitcherController _controller;
@@ -55,6 +61,15 @@ namespace AntigravitySwitcher.UI
         private bool _isDragging;
         private Point _dragStartPoint;
         private string _dragAccountId;
+
+        private bool _searchVisible;
+        private string _searchQuery = string.Empty;
+        private TextBox _activeSearchBox;
+        private StackPanel _accountsListHost;
+        private SwitcherSnapshot _lastRenderedSnap;
+
+        private bool _checkingUpdate;
+        private UpdateCheckResult _updateResult;
 
         public MainWindow(SwitcherController controller, TrayIconHelper tray)
         {
@@ -83,6 +98,7 @@ namespace AntigravitySwitcher.UI
             _scrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             _scrollViewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
             _scrollViewer.Content = _rootHost;
+            ApplyThemeResources();
             Content = _scrollViewer;
 
             SourceInitialized += delegate
@@ -119,7 +135,7 @@ namespace AntigravitySwitcher.UI
             Topmost = true;
             Topmost = false;
             Focus();
-            _controller.RefreshAllEnvironments();
+            _controller.RefreshAllEnvironmentsAsync();
             TriggerUsageRefresh(false);
         }
 
@@ -189,25 +205,110 @@ namespace AntigravitySwitcher.UI
             {
                 MaxHeight = Math.Max(500, SystemParameters.WorkArea.Height - 24);
                 ThemePalette.ApplyWindowTitleBarTheme(this, _palette.IsDark);
-                _controller.RefreshEnvironment();
+                _controller.RefreshEnvironmentAsync();
                 Render();
             }
         }
 
         private void OnPreviewKeyDown(object sender, KeyEventArgs e)
         {
+            ModifierKeys mods = Keyboard.Modifiers;
+
             if (e.Key == Key.Escape)
             {
                 if (_page != PageKind.Accounts)
                 {
                     Navigate(PageKind.Accounts);
                     e.Handled = true;
+                    return;
                 }
-                else if (_manageMode)
+                if (!string.IsNullOrEmpty(_searchQuery))
+                {
+                    _searchQuery = string.Empty;
+                    if (_activeSearchBox != null) _activeSearchBox.Text = string.Empty;
+                    RebuildAccountsListOnly();
+                    e.Handled = true;
+                    return;
+                }
+                if (_searchVisible)
+                {
+                    _searchVisible = false;
+                    Render();
+                    e.Handled = true;
+                    return;
+                }
+                if (_manageMode)
                 {
                     _manageMode = false;
                     Render();
                     e.Handled = true;
+                    return;
+                }
+            }
+
+            if (e.Key == Key.F5 || ((mods & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.R))
+            {
+                if (_page == PageKind.Accounts && !_controller.GetSnapshot().IsBusy)
+                {
+                    _controller.RefreshAllEnvironmentsAsync();
+                    TriggerUsageRefresh(true);
+                    e.Handled = true;
+                }
+                return;
+            }
+
+            if ((mods & ModifierKeys.Control) == ModifierKeys.Control)
+            {
+                if (e.Key == Key.F && _page == PageKind.Accounts)
+                {
+                    _searchVisible = true;
+                    if (_activeSearchBox == null)
+                    {
+                        Render();
+                    }
+                    if (_activeSearchBox != null)
+                    {
+                        _activeSearchBox.Focus();
+                        _activeSearchBox.SelectAll();
+                    }
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.OemComma)
+                {
+                    Navigate(_page == PageKind.Settings ? PageKind.Accounts : PageKind.Settings);
+                    e.Handled = true;
+                    return;
+                }
+                if (e.Key == Key.N && _page == PageKind.Accounts && !_controller.GetSnapshot().IsBusy)
+                {
+                    ExecuteAddAccountAsync();
+                    e.Handled = true;
+                    return;
+                }
+                if (_page == PageKind.Accounts && !_controller.GetSnapshot().IsBusy)
+                {
+                    int tabIdx = -1;
+                    if (e.Key == Key.D1 || e.Key == Key.NumPad1) tabIdx = 0;
+                    else if (e.Key == Key.D2 || e.Key == Key.NumPad2) tabIdx = 1;
+                    else if (e.Key == Key.D3 || e.Key == Key.NumPad3) tabIdx = 2;
+
+                    if (tabIdx >= 0)
+                    {
+                        SwitcherSnapshot snap = _controller.GetSnapshot();
+                        if (tabIdx < snap.Providers.Count)
+                        {
+                            string targetId = snap.Providers[tabIdx].Id;
+                            if (!string.Equals(targetId, snap.ActiveProviderId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _manageMode = false;
+                                _searchQuery = string.Empty;
+                                _controller.SelectProvider(targetId);
+                                TriggerUsageRefresh(false);
+                            }
+                            e.Handled = true;
+                        }
+                    }
                 }
             }
         }
@@ -245,6 +346,14 @@ namespace AntigravitySwitcher.UI
             Background = _palette.Surface;
             Foreground = _palette.Ink;
             ThemePalette.ApplyWindowTitleBarTheme(this, _palette.IsDark);
+            ApplyThemeResources();
+        }
+
+        private void ApplyThemeResources()
+        {
+            Resources[typeof(ScrollBar)] = BuildSlimScrollBarStyle();
+            Resources[typeof(ContextMenu)] = BuildThemedContextMenuStyle();
+            Resources[typeof(MenuItem)] = BuildThemedMenuItemStyle();
         }
 
         private void Navigate(PageKind next)
@@ -262,7 +371,13 @@ namespace AntigravitySwitcher.UI
 
         private void Render(SwitcherSnapshot snap)
         {
+            bool searchHadFocus = _activeSearchBox != null && _activeSearchBox.IsKeyboardFocusWithin;
+            int searchCaret = searchHadFocus ? _activeSearchBox.CaretIndex : -1;
             double prevOffset = _scrollViewer.VerticalOffset;
+
+            _activeSearchBox = null;
+            _accountsListHost = null;
+            _lastRenderedSnap = snap;
             _rootHost.Children.Clear();
 
             string err = !string.IsNullOrWhiteSpace(_localError) ? _localError : snap.ErrorMessage;
@@ -339,9 +454,24 @@ namespace AntigravitySwitcher.UI
                 case PageKind.ConfirmRemove:
                     RenderConfirmRemovePage(snap);
                     break;
+                case PageKind.BackupExport:
+                    RenderBackupExportPage(snap);
+                    break;
+                case PageKind.BackupRestore:
+                    RenderBackupRestorePage(snap);
+                    break;
             }
 
             _scrollViewer.ScrollToVerticalOffset(prevOffset);
+
+            if (searchHadFocus && _activeSearchBox != null)
+            {
+                _activeSearchBox.Focus();
+                if (searchCaret >= 0 && searchCaret <= _activeSearchBox.Text.Length)
+                {
+                    _activeSearchBox.CaretIndex = searchCaret;
+                }
+            }
         }
 
         private void RenderBanner(string message, bool isError, Action onDismiss)
@@ -408,7 +538,7 @@ namespace AntigravitySwitcher.UI
                 {
                     Button manageBtn = MakeIconOnlyButton(
                         _manageMode ? "\uE73E" : "\uE70F",
-                        _manageMode ? "Done managing" : "Manage accounts (reorder, notes, remove)",
+                        _manageMode ? "Done managing (Esc)" : "Manage accounts (reorder, notes, remove)",
                         !snap.IsBusy,
                         delegate
                         {
@@ -424,15 +554,15 @@ namespace AntigravitySwitcher.UI
                     tools.Children.Add(manageBtn);
                 }
 
-                Button refreshBtn = MakeIconOnlyButton("\uE72C", "Refresh quota & live login", !snap.IsBusy, delegate
+                Button refreshBtn = MakeIconOnlyButton("\uE72C", "Refresh quota & live login (Ctrl+R / F5)", !snap.IsBusy, delegate
                 {
-                    _controller.RefreshAllEnvironments();
+                    _controller.RefreshAllEnvironmentsAsync();
                     TriggerUsageRefresh(true);
                 });
                 refreshBtn.Margin = new Thickness(0, 0, 6, 0);
                 tools.Children.Add(refreshBtn);
 
-                Button settingsBtn = MakeIconOnlyButton("\uE713", "Settings", true, delegate
+                Button settingsBtn = MakeIconOnlyButton("\uE713", "Settings (Ctrl+,)", true, delegate
                 {
                     Navigate(PageKind.Settings);
                 });
@@ -444,13 +574,20 @@ namespace AntigravitySwitcher.UI
             else
             {
                 StackPanel backRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                Button backBtn = MakeIconOnlyButton("\uE72B", "Back", true, delegate { Navigate(PageKind.Accounts); });
+                Button backBtn = MakeIconOnlyButton("\uE72B", "Back (Esc)", true, delegate
+                {
+                    Navigate(_page == PageKind.BackupExport || _page == PageKind.BackupRestore
+                        ? PageKind.Settings
+                        : PageKind.Accounts);
+                });
                 backBtn.Margin = new Thickness(0, 0, 10, 0);
                 backRow.Children.Add(backBtn);
 
                 string pageTitle = _page == PageKind.Settings ? "Settings"
                     : _page == PageKind.EditNote ? "Edit Account Note"
                     : _page == PageKind.ConfirmSwitch ? "Switch Account"
+                    : _page == PageKind.BackupExport ? "Export Encrypted Backup"
+                    : _page == PageKind.BackupRestore ? "Restore Encrypted Backup"
                     : "Remove Account";
                 backRow.Children.Add(MakeText(pageTitle, 17, _palette.Ink, true));
                 Grid.SetColumn(backRow, 0);
@@ -516,9 +653,10 @@ namespace AntigravitySwitcher.UI
                 tab.Foreground = selected ? _palette.Ink : _palette.Muted;
                 tab.Cursor = Cursors.Hand;
                 tab.IsEnabled = !snap.IsBusy;
+                string shortcut = "Ctrl+" + (i + 1);
                 tab.ToolTip = item.DesktopInstalled
-                    ? (item.DisplayName + (string.IsNullOrEmpty(item.ActiveEmail) ? "" : (" (" + item.ActiveEmail + ")")))
-                    : (item.DisplayName + " (not detected)");
+                    ? (item.DisplayName + " (" + shortcut + ")" + (string.IsNullOrEmpty(item.ActiveEmail) ? "" : (" — " + item.ActiveEmail)))
+                    : (item.DisplayName + " (" + shortcut + " — not detected)");
 
                 StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
                 sp.Children.Add(MakeText(item.ShortName, 12, selected ? _palette.Ink : _palette.Muted, selected));
@@ -539,6 +677,7 @@ namespace AntigravitySwitcher.UI
                 {
                     if (snap.IsBusy || selected) return;
                     _manageMode = false;
+                    _searchQuery = string.Empty;
                     _controller.SelectProvider(provId);
                     TriggerUsageRefresh(false);
                 };
@@ -599,6 +738,149 @@ namespace AntigravitySwitcher.UI
                 _rootHost.Children.Add(regCard);
             }
 
+            // Smart Switch ("Best Quota") quick pill when a non-active account has higher quota
+            AccountRowView bestCandidate = FindSmartSwitchCandidate(snap);
+            if (bestCandidate != null && !_manageMode)
+            {
+                int? bestPct = bestCandidate.Usage.GetPreferredPercent(snap.Settings.StatusBarUsageWindow);
+                string bestLabel = string.Format("Smart Switch: {0} ({1}%)",
+                    bestCandidate.Profile.GetPreferredTitle(),
+                    bestPct.HasValue ? bestPct.Value : 0);
+
+                Button smartBtn = new Button();
+                smartBtn.Margin = new Thickness(20, 0, 20, 10);
+                smartBtn.Padding = new Thickness(11, 7, 11, 7);
+                smartBtn.Background = _palette.Selected;
+                smartBtn.BorderBrush = _palette.Accent;
+                smartBtn.BorderThickness = new Thickness(1);
+                smartBtn.Foreground = _palette.Ink;
+                smartBtn.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+                smartBtn.Cursor = Cursors.Hand;
+                smartBtn.IsEnabled = !snap.IsBusy;
+                smartBtn.ToolTip = "Switch immediately to the account with the highest remaining quota (" + bestCandidate.Profile.Email + ")";
+
+                Grid sg = new Grid();
+                sg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                sg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                sg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBlock bolt = new TextBlock
+                {
+                    Text = "\uE945",
+                    FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                    FontSize = 12,
+                    Foreground = _palette.Accent,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 8, 0)
+                };
+                TextBlock lbl = MakeText(bestLabel, 11.5, _palette.Ink, true);
+                TextBlock arrow = MakeText("Switch", 11, _palette.Accent, true);
+                arrow.Margin = new Thickness(8, 0, 0, 0);
+
+                Grid.SetColumn(bolt, 0);
+                Grid.SetColumn(lbl, 1);
+                Grid.SetColumn(arrow, 2);
+                sg.Children.Add(bolt);
+                sg.Children.Add(lbl);
+                sg.Children.Add(arrow);
+                smartBtn.Content = sg;
+                ApplyFluentButtonTemplate(smartBtn, false);
+
+                AccountRowView capturedBest = bestCandidate;
+                smartBtn.Click += delegate
+                {
+                    if (snap.IsBusy) return;
+                    if (snap.Settings.ConfirmBeforeSwitch)
+                    {
+                        _targetAccount = capturedBest;
+                        Navigate(PageKind.ConfirmSwitch);
+                    }
+                    else
+                    {
+                        ExecuteSwitchAsync(capturedBest.Profile.Id);
+                    }
+                };
+                _rootHost.Children.Add(smartBtn);
+            }
+
+            // Instant search box (auto-shown at 4+ accounts or toggled with Ctrl+F)
+            bool showSearch = _searchVisible || snap.Accounts.Count >= 4 || !string.IsNullOrEmpty(_searchQuery);
+            if (showSearch && snap.Accounts.Count > 0)
+            {
+                Border searchHost = new Border();
+                searchHost.Margin = new Thickness(20, 0, 20, 10);
+                searchHost.Padding = new Thickness(8, 4, 6, 4);
+                searchHost.CornerRadius = new CornerRadius(4);
+                searchHost.Background = _palette.ListSurface;
+                searchHost.BorderBrush = _palette.Line;
+                searchHost.BorderThickness = new Thickness(1);
+
+                Grid searchGrid = new Grid();
+                searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                TextBlock searchIcon = new TextBlock
+                {
+                    Text = "\uE721",
+                    FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                    FontSize = 11.5,
+                    Foreground = _palette.Muted,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(2, 0, 7, 0)
+                };
+                Grid.SetColumn(searchIcon, 0);
+                searchGrid.Children.Add(searchIcon);
+
+                Grid inputLayer = new Grid();
+                TextBlock placeholder = MakeText("Filter accounts by email, note, or plan... (Ctrl+F)", 11.5, _palette.Muted, false);
+                placeholder.IsHitTestVisible = false;
+                placeholder.Visibility = string.IsNullOrEmpty(_searchQuery) ? Visibility.Visible : Visibility.Collapsed;
+
+                TextBox box = new TextBox();
+                box.Text = _searchQuery ?? string.Empty;
+                box.FontSize = 12;
+                box.Background = Brushes.Transparent;
+                box.Foreground = _palette.Ink;
+                box.CaretBrush = _palette.Ink;
+                box.BorderThickness = new Thickness(0);
+                box.VerticalContentAlignment = VerticalAlignment.Center;
+                box.Padding = new Thickness(0, 2, 0, 2);
+                _activeSearchBox = box;
+
+                Button clearBtn = MakeIconOnlyButton("\uE711", "Clear search (Esc)", true, delegate
+                {
+                    _searchQuery = string.Empty;
+                    _searchVisible = false;
+                    Render();
+                });
+                clearBtn.MinWidth = 22;
+                clearBtn.MinHeight = 22;
+                clearBtn.Padding = new Thickness(4, 2, 4, 2);
+                clearBtn.BorderThickness = new Thickness(0);
+                clearBtn.Background = Brushes.Transparent;
+                clearBtn.Visibility = string.IsNullOrEmpty(_searchQuery) ? Visibility.Collapsed : Visibility.Visible;
+
+                box.TextChanged += delegate
+                {
+                    _searchQuery = box.Text ?? string.Empty;
+                    placeholder.Visibility = string.IsNullOrEmpty(_searchQuery) ? Visibility.Visible : Visibility.Collapsed;
+                    clearBtn.Visibility = string.IsNullOrEmpty(_searchQuery) ? Visibility.Collapsed : Visibility.Visible;
+                    RebuildAccountsListOnly();
+                };
+
+                inputLayer.Children.Add(placeholder);
+                inputLayer.Children.Add(box);
+                Grid.SetColumn(inputLayer, 1);
+                searchGrid.Children.Add(inputLayer);
+
+                Grid.SetColumn(clearBtn, 2);
+                searchGrid.Children.Add(clearBtn);
+
+                searchHost.Child = searchGrid;
+                _rootHost.Children.Add(searchHost);
+            }
+
             // Rounded account card (exact Codex-Account-Switcher card rhythm)
             Border card = new Border();
             card.Margin = new Thickness(20, 0, 20, 14);
@@ -607,38 +889,14 @@ namespace AntigravitySwitcher.UI
             card.BorderThickness = new Thickness(1);
             card.CornerRadius = new CornerRadius(4);
 
-            StackPanel listPanel = new StackPanel();
-            if (snap.Accounts.Count == 0)
-            {
-                StackPanel empty = new StackPanel { Margin = new Thickness(16, 22, 16, 22) };
-                TextBlock emptyTitle = MakeText("No " + snap.ActiveProviderShortName + " accounts saved yet", 13, _palette.Ink, true);
-                emptyTitle.HorizontalAlignment = HorizontalAlignment.Center;
-                string emptyDesc = snap.ActiveProviderId == QoderDesktopProvider.ProviderId
-                    ? "Register your current Qoder Desktop login above, or click '+ Add Account' to sign in through Qoder Desktop."
-                    : "Register your current Desktop login above, or click '+ Add Account' to sign in via your browser without disturbing your active session.";
-                TextBlock emptySub = MakeText(emptyDesc, 11.5, _palette.Muted, false);
-                emptySub.TextWrapping = TextWrapping.Wrap;
-                emptySub.TextAlignment = TextAlignment.Center;
-                emptySub.Margin = new Thickness(0, 6, 0, 0);
-                empty.Children.Add(emptyTitle);
-                empty.Children.Add(emptySub);
-                listPanel.Children.Add(empty);
-            }
-            else
-            {
-                for (int i = 0; i < snap.Accounts.Count; i++)
-                {
-                    if (i > 0) listPanel.Children.Add(MakeRule());
-                    listPanel.Children.Add(BuildAccountRow(snap, snap.Accounts[i]));
-                }
-            }
-
-            card.Child = listPanel;
+            _accountsListHost = new StackPanel();
+            PopulateAccountsList(_accountsListHost, snap);
+            card.Child = _accountsListHost;
             _rootHost.Children.Add(card);
 
             if (_manageMode && snap.Accounts.Count > 1)
             {
-                TextBlock dragHint = MakeText("Drag \u2630 handles to reorder accounts. Click \u270E to add a note.", 11, _palette.Muted, false);
+                TextBlock dragHint = MakeText("Drag \u2630 handles to reorder accounts. Right-click any row for quick actions.", 11, _palette.Muted, false);
                 dragHint.Margin = new Thickness(20, -6, 20, 12);
                 _rootHost.Children.Add(dragHint);
             }
@@ -663,6 +921,7 @@ namespace AntigravitySwitcher.UI
                 {
                     ExecuteAddAccountAsync();
                 });
+                addBtn.ToolTip = "Add a new " + snap.ActiveProviderShortName + " account (Ctrl+N)";
                 Grid.SetColumn(addBtn, 0);
                 footer.Children.Add(addBtn);
             }
@@ -686,7 +945,94 @@ namespace AntigravitySwitcher.UI
             _rootHost.Children.Add(footer);
         }
 
-        private UIElement BuildAccountRow(SwitcherSnapshot snap, AccountRowView row)
+        private AccountRowView FindSmartSwitchCandidate(SwitcherSnapshot snap)
+        {
+            if (snap == null || snap.Accounts == null || snap.Accounts.Count < 2) return null;
+
+            AccountRowView best = _controller.FindBestAvailableAccount(snap.ActiveProviderId);
+            if (best == null || best.Usage == null) return null;
+
+            string prefWindow = snap.Settings.StatusBarUsageWindow;
+            int? bestPct = best.Usage.GetPreferredPercent(prefWindow);
+            if (!bestPct.HasValue || bestPct.Value <= 0) return null;
+
+            AccountRowView active = snap.Accounts.FirstOrDefault(a => a.IsActive);
+            if (active != null && active.Usage != null && (active.Usage.Status == "ok" || active.Usage.Status == "stale"))
+            {
+                int? activePct = active.Usage.GetPreferredPercent(prefWindow);
+                // Show Smart Switch when active is below 50% or another account has at least 15% more headroom
+                if (activePct.HasValue && bestPct.Value < activePct.Value + 15 && activePct.Value >= 50)
+                {
+                    return null;
+                }
+            }
+            return best;
+        }
+
+        private void RebuildAccountsListOnly()
+        {
+            if (_accountsListHost == null || _lastRenderedSnap == null) return;
+            _accountsListHost.Children.Clear();
+            PopulateAccountsList(_accountsListHost, _lastRenderedSnap);
+        }
+
+        private void PopulateAccountsList(StackPanel listPanel, SwitcherSnapshot snap)
+        {
+            if (snap.Accounts.Count == 0)
+            {
+                StackPanel empty = new StackPanel { Margin = new Thickness(16, 22, 16, 22) };
+                TextBlock emptyTitle = MakeText("No " + snap.ActiveProviderShortName + " accounts saved yet", 13, _palette.Ink, true);
+                emptyTitle.HorizontalAlignment = HorizontalAlignment.Center;
+                string emptyDesc = snap.ActiveProviderId == QoderDesktopProvider.ProviderId
+                    ? "Register your current Qoder Desktop login above, or click '+ Add Account' to sign in through Qoder Desktop."
+                    : "Register your current Desktop login above, or click '+ Add Account' to sign in via your browser without disturbing your active session.";
+                TextBlock emptySub = MakeText(emptyDesc, 11.5, _palette.Muted, false);
+                emptySub.TextWrapping = TextWrapping.Wrap;
+                emptySub.TextAlignment = TextAlignment.Center;
+                emptySub.Margin = new Thickness(0, 6, 0, 0);
+                empty.Children.Add(emptyTitle);
+                empty.Children.Add(emptySub);
+                listPanel.Children.Add(empty);
+                return;
+            }
+
+            List<AccountRowView> filtered = FilterAccounts(snap.Accounts, _searchQuery);
+            if (filtered.Count == 0)
+            {
+                StackPanel noMatch = new StackPanel { Margin = new Thickness(16, 18, 16, 18) };
+                TextBlock t = MakeText("No matching accounts for \"" + _searchQuery.Trim() + "\"", 12, _palette.Muted, false);
+                t.HorizontalAlignment = HorizontalAlignment.Center;
+                noMatch.Children.Add(t);
+                listPanel.Children.Add(noMatch);
+                return;
+            }
+
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                if (i > 0) listPanel.Children.Add(MakeRule());
+                listPanel.Children.Add(BuildAccountRow(snap, filtered[i], i, filtered.Count));
+            }
+        }
+
+        private static List<AccountRowView> FilterAccounts(List<AccountRowView> source, string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return source;
+            string q = query.Trim();
+            List<AccountRowView> result = new List<AccountRowView>();
+            foreach (AccountRowView row in source)
+            {
+                if ((row.Profile.Email ?? string.Empty).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (row.Profile.Note ?? string.Empty).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (row.Profile.DisplayName ?? string.Empty).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (row.Profile.UserTier ?? string.Empty).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    result.Add(row);
+                }
+            }
+            return result;
+        }
+
+        private UIElement BuildAccountRow(SwitcherSnapshot snap, AccountRowView row, int indexInList, int totalInList)
         {
             string accountId = row.Profile.Id;
 
@@ -853,10 +1199,13 @@ namespace AntigravitySwitcher.UI
 
             rowBorder.Child = grid;
 
+            ContextMenu ctx = BuildAccountContextMenu(snap, row, indexInList, totalInList);
+
             if (!_manageMode)
             {
                 Button btn = new Button();
                 btn.Content = rowBorder;
+                btn.ContextMenu = ctx;
                 btn.HorizontalContentAlignment = HorizontalAlignment.Stretch;
                 btn.Padding = new Thickness(0);
                 btn.BorderThickness = new Thickness(0);
@@ -864,8 +1213,8 @@ namespace AntigravitySwitcher.UI
                 btn.Cursor = row.IsActive ? Cursors.Arrow : Cursors.Hand;
                 btn.IsEnabled = !snap.IsBusy;
                 btn.ToolTip = row.IsActive
-                    ? ("Currently active in " + snap.ActiveProviderName)
-                    : ("Click to switch " + snap.ActiveProviderName + " to " + row.Profile.Email);
+                    ? ("Currently active in " + snap.ActiveProviderName + " (right-click for options)")
+                    : ("Click to switch " + snap.ActiveProviderName + " to " + row.Profile.Email + " (right-click for options)");
 
                 ControlTemplate tpl = new ControlTemplate(typeof(Button));
                 FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
@@ -902,7 +1251,79 @@ namespace AntigravitySwitcher.UI
                 return btn;
             }
 
+            rowBorder.ContextMenu = ctx;
             return rowBorder;
+        }
+
+        private ContextMenu BuildAccountContextMenu(SwitcherSnapshot snap, AccountRowView row, int indexInList, int totalInList)
+        {
+            ContextMenu menu = new ContextMenu();
+            string accountId = row.Profile.Id;
+            string email = row.Profile.Email;
+
+            MenuItem switchItem = new MenuItem { Header = "Switch to this account", IsEnabled = !snap.IsBusy && !row.IsActive };
+            switchItem.Click += delegate
+            {
+                if (snap.Settings.ConfirmBeforeSwitch)
+                {
+                    _targetAccount = row;
+                    Navigate(PageKind.ConfirmSwitch);
+                }
+                else
+                {
+                    ExecuteSwitchAsync(accountId);
+                }
+            };
+            menu.Items.Add(switchItem);
+
+            MenuItem refreshItem = new MenuItem { Header = "Refresh quota", IsEnabled = !snap.IsBusy };
+            refreshItem.Click += delegate
+            {
+                Task.Run(async delegate
+                {
+                    try { await _controller.RefreshSingleAccountUsageAsync(accountId, CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                });
+            };
+            menu.Items.Add(refreshItem);
+
+            MenuItem copyItem = new MenuItem { Header = "Copy email" };
+            copyItem.Click += delegate
+            {
+                try { Clipboard.SetText(email); } catch { }
+            };
+            menu.Items.Add(copyItem);
+
+            MenuItem noteItem = new MenuItem { Header = "Edit note...", IsEnabled = !snap.IsBusy };
+            noteItem.Click += delegate
+            {
+                _targetAccount = row;
+                Navigate(PageKind.EditNote);
+            };
+            menu.Items.Add(noteItem);
+
+            if (string.IsNullOrWhiteSpace(_searchQuery) && totalInList > 1)
+            {
+                menu.Items.Add(new Separator());
+                MenuItem upItem = new MenuItem { Header = "Move up", IsEnabled = !snap.IsBusy && indexInList > 0 };
+                upItem.Click += delegate { _controller.MoveAccountByOffset(accountId, -1); };
+                menu.Items.Add(upItem);
+
+                MenuItem downItem = new MenuItem { Header = "Move down", IsEnabled = !snap.IsBusy && indexInList < totalInList - 1 };
+                downItem.Click += delegate { _controller.MoveAccountByOffset(accountId, 1); };
+                menu.Items.Add(downItem);
+            }
+
+            menu.Items.Add(new Separator());
+            MenuItem removeItem = new MenuItem { Header = "Remove from vault...", IsEnabled = !snap.IsBusy };
+            removeItem.Click += delegate
+            {
+                _targetAccount = row;
+                Navigate(PageKind.ConfirmRemove);
+            };
+            menu.Items.Add(removeItem);
+
+            return menu;
         }
 
         private void AppendUsageLines(StackPanel container, SwitcherSnapshot snap, UsageSnapshot usage)
@@ -992,6 +1413,7 @@ namespace AntigravitySwitcher.UI
 
             string resetLabel = FormatResetTime(bucket.ResetTimeUtc);
             string rightStr = string.IsNullOrEmpty(resetLabel) ? (pct + "%") : (pct + "% · " + resetLabel);
+            if (isStale) rightStr += " (cached)";
             TextBlock right = MakeText(rightStr, 10.5, isWarn ? _palette.Warning : _palette.Muted, false);
             Typography.SetNumeralAlignment(right, FontNumeralAlignment.Tabular);
             Grid.SetColumn(right, 2);
@@ -1081,9 +1503,13 @@ namespace AntigravitySwitcher.UI
                     })
             }));
 
-            sp.Children.Add(MakeSectionHeader("Vault & Diagnostics", true));
+            sp.Children.Add(MakeSectionHeader("Encrypted Vault, Backup & Diagnostics", true));
             sp.Children.Add(MakeSettingsCard(new UIElement[]
             {
+                MakeSettingsActionRow("Export encrypted backup (.agybackup)", "Export", delegate { Navigate(PageKind.BackupExport); }),
+                MakeRule(),
+                MakeSettingsActionRow("Restore encrypted backup (.agybackup)", "Restore", delegate { Navigate(PageKind.BackupRestore); }),
+                MakeRule(),
                 MakeSettingsActionRow("Import " + snap.ActiveProviderShortName + " credential file", "Import", delegate { HandleImportTokenFile(); }),
                 MakeRule(),
                 MakeSettingsActionRow("Open encrypted vault folder", "Open", delegate
@@ -1091,11 +1517,25 @@ namespace AntigravitySwitcher.UI
                     try { Process.Start("explorer.exe", _controller.Vault.DataHome); } catch { }
                 }),
                 MakeRule(),
+                MakeSettingsActionRow("Open diagnostic log", "Log", delegate
+                {
+                    string logPath = AppLogger.LogFilePath;
+                    if (!string.IsNullOrEmpty(logPath) && File.Exists(logPath))
+                    {
+                        try { Process.Start(new ProcessStartInfo(logPath) { UseShellExecute = true }); } catch { }
+                    }
+                    else
+                    {
+                        _localError = "No diagnostic log entries recorded yet.";
+                        Render();
+                    }
+                }),
+                MakeRule(),
                 MakeSettingsActionRow("Run built-in self-tests", "Run", delegate
                 {
                     string report;
                     int code = SelfTestRunner.RunAll(out report);
-                    MessageBox.Show(this, report, code == 0 ? "Self-Tests Passed (11/11)" : "Self-Tests Failed", MessageBoxButton.OK, code == 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
+                    MessageBox.Show(this, report, code == 0 ? "Self-Tests Passed" : "Self-Tests Failed", MessageBoxButton.OK, code == 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
                 })
             }));
 
@@ -1125,7 +1565,195 @@ namespace AntigravitySwitcher.UI
             }
             sp.Children.Add(MakeSettingsCard(agentRows.ToArray()));
 
+            // About & Updates card
+            sp.Children.Add(MakeSectionHeader("About & Updates", true));
+            List<UIElement> aboutRows = new List<UIElement>();
+            Grid verRow = new Grid { Margin = new Thickness(12, 10, 12, 10) };
+            verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel verInfo = new StackPanel();
+            verInfo.Children.Add(MakeText("AGY Switch v" + UpdateChecker.CurrentVersion, 12.5, _palette.Ink, true));
+            string updateSub = _checkingUpdate
+                ? "Checking GitHub Releases..."
+                : (_updateResult == null
+                    ? "Check GitHub for newer releases."
+                    : (!string.IsNullOrEmpty(_updateResult.ErrorMessage)
+                        ? _updateResult.ErrorMessage
+                        : (_updateResult.UpdateAvailable
+                            ? ("New version available: v" + _updateResult.LatestVersion)
+                            : ("You are up to date (v" + _updateResult.CurrentVersion + ")."))));
+            TextBlock verSub = MakeText(updateSub, 10.5, (_updateResult != null && _updateResult.UpdateAvailable) ? _palette.Accent : _palette.Muted, false);
+            verSub.TextWrapping = TextWrapping.Wrap;
+            verSub.Margin = new Thickness(0, 2, 8, 0);
+            verInfo.Children.Add(verSub);
+            Grid.SetColumn(verInfo, 0);
+            verRow.Children.Add(verInfo);
+
+            if (_updateResult != null && _updateResult.UpdateAvailable)
+            {
+                string dlUrl = _updateResult.ReleaseUrl;
+                Button dlBtn = MakeSmallButton("\uE896", "Download", true, delegate
+                {
+                    try { Process.Start(new ProcessStartInfo(dlUrl) { UseShellExecute = true }); } catch { }
+                });
+                Grid.SetColumn(dlBtn, 1);
+                verRow.Children.Add(dlBtn);
+            }
+            else
+            {
+                Button chkBtn = MakeSmallButton(null, _checkingUpdate ? "Checking..." : "Check", false, delegate
+                {
+                    if (_checkingUpdate) return;
+                    _checkingUpdate = true;
+                    Render();
+                    Task.Run(async delegate
+                    {
+                        UpdateCheckResult r = await UpdateChecker.CheckLatestAsync(CancellationToken.None).ConfigureAwait(false);
+                        await Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            _updateResult = r;
+                            _checkingUpdate = false;
+                            Render();
+                        }));
+                    });
+                });
+                chkBtn.IsEnabled = !_checkingUpdate;
+                Grid.SetColumn(chkBtn, 1);
+                verRow.Children.Add(chkBtn);
+            }
+
+            aboutRows.Add(verRow);
+            sp.Children.Add(MakeSettingsCard(aboutRows.ToArray()));
+
+            TextBlock shortcutsHint = MakeText("Shortcuts: Ctrl+1/2/3 tabs · Ctrl+F search · Ctrl+R refresh · Ctrl+N add · Ctrl+, settings", 10.5, _palette.Muted, false);
+            shortcutsHint.TextWrapping = TextWrapping.Wrap;
+            shortcutsHint.Margin = new Thickness(2, 12, 2, 0);
+            sp.Children.Add(shortcutsHint);
+
             _rootHost.Children.Add(sp);
+        }
+
+        private void RenderBackupExportPage(SwitcherSnapshot snap)
+        {
+            StackPanel sp = new StackPanel { Margin = new Thickness(20, 0, 20, 20) };
+            TextBlock intro = MakeText(
+                string.Format("Encrypt all {0} saved account(s) into a password-protected .agybackup file (AES-256-CBC + HMAC-SHA256).", snap.AllAccounts.Count),
+                12, _palette.Muted, false);
+            intro.TextWrapping = TextWrapping.Wrap;
+            intro.Margin = new Thickness(0, 0, 0, 12);
+            sp.Children.Add(intro);
+
+            sp.Children.Add(MakeText("Passphrase (min 6 characters)", 12, _palette.Ink, true));
+            PasswordBox pw1 = MakeThemedPasswordBox();
+            pw1.Margin = new Thickness(0, 6, 0, 10);
+            sp.Children.Add(pw1);
+
+            sp.Children.Add(MakeText("Confirm passphrase", 12, _palette.Ink, true));
+            PasswordBox pw2 = MakeThemedPasswordBox();
+            pw2.Margin = new Thickness(0, 6, 0, 14);
+            sp.Children.Add(pw2);
+
+            StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            Button cancel = MakeActionButton(null, "Cancel", false, true, delegate { Navigate(PageKind.Settings); });
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            Button export = MakeActionButton("\uE74E", "Choose File & Export", true, snap.AllAccounts.Count > 0, delegate
+            {
+                string p1 = pw1.Password ?? string.Empty;
+                string p2 = pw2.Password ?? string.Empty;
+                if (p1.Length < 6)
+                {
+                    _localError = "Passphrase must be at least 6 characters.";
+                    Render();
+                    return;
+                }
+                if (!string.Equals(p1, p2, StringComparison.Ordinal))
+                {
+                    _localError = "Passphrases do not match.";
+                    Render();
+                    return;
+                }
+
+                SaveFileDialog dlg = new SaveFileDialog();
+                dlg.Title = "Save Encrypted AGY Switch Vault Backup";
+                dlg.Filter = "AGY Switch Encrypted Backup (*.agybackup)|*.agybackup";
+                dlg.FileName = "agyswitch-vault-" + DateTime.Now.ToString("yyyy-MM-dd") + ".agybackup";
+                if (dlg.ShowDialog(this) == true)
+                {
+                    try
+                    {
+                        _controller.ExportEncryptedBackup(dlg.FileName, p1);
+                        Navigate(PageKind.Settings);
+                    }
+                    catch (Exception ex)
+                    {
+                        _localError = ex.Message;
+                        Render();
+                    }
+                }
+            });
+            export.IsDefault = true;
+            btns.Children.Add(cancel);
+            btns.Children.Add(export);
+            sp.Children.Add(btns);
+
+            _rootHost.Children.Add(sp);
+            pw1.Loaded += delegate { pw1.Focus(); };
+        }
+
+        private void RenderBackupRestorePage(SwitcherSnapshot snap)
+        {
+            StackPanel sp = new StackPanel { Margin = new Thickness(20, 0, 20, 20) };
+            TextBlock intro = MakeText(
+                "Restore accounts from an encrypted .agybackup archive. Existing accounts with matching identities are safely updated.",
+                12, _palette.Muted, false);
+            intro.TextWrapping = TextWrapping.Wrap;
+            intro.Margin = new Thickness(0, 0, 0, 12);
+            sp.Children.Add(intro);
+
+            sp.Children.Add(MakeText("Backup passphrase", 12, _palette.Ink, true));
+            PasswordBox pw = MakeThemedPasswordBox();
+            pw.Margin = new Thickness(0, 6, 0, 14);
+            sp.Children.Add(pw);
+
+            StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            Button cancel = MakeActionButton(null, "Cancel", false, true, delegate { Navigate(PageKind.Settings); });
+            cancel.Margin = new Thickness(0, 0, 8, 0);
+            Button restore = MakeActionButton("\uE8E5", "Select File & Restore", true, true, delegate
+            {
+                string pass = pw.Password ?? string.Empty;
+                if (string.IsNullOrEmpty(pass))
+                {
+                    _localError = "Enter the backup passphrase first.";
+                    Render();
+                    return;
+                }
+
+                OpenFileDialog dlg = new OpenFileDialog();
+                dlg.Title = "Select Encrypted AGY Switch Backup";
+                dlg.Filter = "AGY Switch Encrypted Backup (*.agybackup)|*.agybackup|All files (*.*)|*.*";
+                if (dlg.ShowDialog(this) == true)
+                {
+                    try
+                    {
+                        _controller.ImportEncryptedBackup(dlg.FileName, pass);
+                        Navigate(PageKind.Accounts);
+                        TriggerUsageRefresh(true);
+                    }
+                    catch (Exception ex)
+                    {
+                        _localError = ex.Message;
+                        Render();
+                    }
+                }
+            });
+            restore.IsDefault = true;
+            btns.Children.Add(cancel);
+            btns.Children.Add(restore);
+            sp.Children.Add(btns);
+
+            _rootHost.Children.Add(sp);
+            pw.Loaded += delegate { pw.Focus(); };
         }
 
         private void RenderEditNotePage(SwitcherSnapshot snap)
@@ -1282,6 +1910,18 @@ namespace AntigravitySwitcher.UI
             }
         }
 
+        private PasswordBox MakeThemedPasswordBox()
+        {
+            PasswordBox pw = new PasswordBox();
+            pw.Padding = new Thickness(8, 6, 8, 6);
+            pw.MinHeight = 32;
+            pw.Background = _palette.ListSurface;
+            pw.Foreground = _palette.Ink;
+            pw.BorderBrush = _palette.Line;
+            pw.CaretBrush = _palette.Ink;
+            return pw;
+        }
+
         private TextBlock MakeText(string text, double fontSize, Brush foreground, bool semiBold)
         {
             TextBlock tb = new TextBlock();
@@ -1364,7 +2004,17 @@ namespace AntigravitySwitcher.UI
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             TextBlock lbl = MakeText(title, 12.5, _palette.Ink, false);
-            ComboBox box = new ComboBox { MinWidth = 128, VerticalAlignment = VerticalAlignment.Center };
+            ComboBox box = new ComboBox
+            {
+                MinWidth = 132,
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = _palette.ButtonBg,
+                Foreground = _palette.Ink,
+                BorderBrush = _palette.Line,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 4, 24, 4)
+            };
+            ApplyFluentComboBoxTemplate(box);
             foreach (string item in items) box.Items.Add(item);
             box.SelectedIndex = Math.Max(0, Math.Min(items.Length - 1, selectedIndex));
             box.SelectionChanged += delegate { if (box.SelectedIndex >= 0) onChanged(box.SelectedIndex); };
@@ -1374,6 +2024,197 @@ namespace AntigravitySwitcher.UI
             g.Children.Add(lbl);
             g.Children.Add(box);
             return g;
+        }
+
+        private void ApplyFluentComboBoxTemplate(ComboBox box)
+        {
+            Style itemStyle = new Style(typeof(ComboBoxItem));
+            itemStyle.Setters.Add(new Setter(Control.ForegroundProperty, _palette.Ink));
+            itemStyle.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+            itemStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 5, 8, 5)));
+
+            ControlTemplate itemTpl = new ControlTemplate(typeof(ComboBoxItem));
+            FrameworkElementFactory itemBd = new FrameworkElementFactory(typeof(Border));
+            itemBd.Name = "ItemBd";
+            itemBd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            itemBd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            FrameworkElementFactory itemCp = new FrameworkElementFactory(typeof(ContentPresenter));
+            itemBd.AppendChild(itemCp);
+            itemTpl.VisualTree = itemBd;
+
+            Trigger itemHover = new Trigger { Property = ComboBoxItem.IsHighlightedProperty, Value = true };
+            itemHover.Setters.Add(new Setter(Border.BackgroundProperty, _palette.Selected, "ItemBd"));
+            itemTpl.Triggers.Add(itemHover);
+
+            itemStyle.Setters.Add(new Setter(Control.TemplateProperty, itemTpl));
+            box.ItemContainerStyle = itemStyle;
+
+            ControlTemplate tpl = new ControlTemplate(typeof(ComboBox));
+            FrameworkElementFactory root = new FrameworkElementFactory(typeof(Grid));
+
+            FrameworkElementFactory toggle = new FrameworkElementFactory(typeof(ToggleButton));
+            toggle.Name = "ToggleButton";
+            toggle.SetValue(ToggleButton.FocusableProperty, false);
+            toggle.SetValue(ToggleButton.ClickModeProperty, ClickMode.Press);
+            toggle.SetBinding(ToggleButton.IsCheckedProperty, new System.Windows.Data.Binding("IsDropDownOpen")
+            {
+                Mode = System.Windows.Data.BindingMode.TwoWay,
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+
+            ControlTemplate toggleTpl = new ControlTemplate(typeof(ToggleButton));
+            FrameworkElementFactory toggleBd = new FrameworkElementFactory(typeof(Border));
+            toggleBd.Name = "ToggleChrome";
+            toggleBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+            toggleBd.SetValue(Border.BackgroundProperty, _palette.ButtonBg);
+            toggleBd.SetValue(Border.BorderBrushProperty, _palette.Line);
+            toggleBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+
+            FrameworkElementFactory chevron = new FrameworkElementFactory(typeof(TextBlock));
+            chevron.SetValue(TextBlock.TextProperty, "\uE70D");
+            chevron.SetValue(TextBlock.FontFamilyProperty, new FontFamily("Segoe MDL2 Assets"));
+            chevron.SetValue(TextBlock.FontSizeProperty, 9.5);
+            chevron.SetValue(TextBlock.ForegroundProperty, _palette.Muted);
+            chevron.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Right);
+            chevron.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
+            chevron.SetValue(TextBlock.MarginProperty, new Thickness(0, 0, 8, 0));
+            toggleBd.AppendChild(chevron);
+            toggleTpl.VisualTree = toggleBd;
+
+            Trigger toggleHover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            toggleHover.Setters.Add(new Setter(Border.BackgroundProperty, _palette.ButtonHover, "ToggleChrome"));
+            toggleTpl.Triggers.Add(toggleHover);
+            toggle.SetValue(Control.TemplateProperty, toggleTpl);
+            root.AppendChild(toggle);
+
+            FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.Name = "ContentSite";
+            cp.SetValue(ContentPresenter.IsHitTestVisibleProperty, false);
+            cp.SetValue(ContentPresenter.MarginProperty, new Thickness(8, 4, 24, 4));
+            cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+            cp.SetBinding(ContentPresenter.ContentProperty, new System.Windows.Data.Binding("SelectionBoxItem")
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+            root.AppendChild(cp);
+
+            FrameworkElementFactory popup = new FrameworkElementFactory(typeof(Popup));
+            popup.Name = "Popup";
+            popup.SetValue(Popup.PlacementProperty, PlacementMode.Bottom);
+            popup.SetValue(Popup.AllowsTransparencyProperty, true);
+            popup.SetValue(Popup.FocusableProperty, false);
+            popup.SetValue(Popup.PopupAnimationProperty, PopupAnimation.Fade);
+            popup.SetBinding(Popup.IsOpenProperty, new System.Windows.Data.Binding("IsDropDownOpen")
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+
+            FrameworkElementFactory dropBd = new FrameworkElementFactory(typeof(Border));
+            dropBd.SetValue(Border.BackgroundProperty, _palette.ListSurface);
+            dropBd.SetValue(Border.BorderBrushProperty, _palette.Line);
+            dropBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            dropBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+            dropBd.SetValue(Border.MarginProperty, new Thickness(0, 2, 0, 0));
+            dropBd.SetBinding(FrameworkElement.MinWidthProperty, new System.Windows.Data.Binding("ActualWidth")
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+            });
+
+            FrameworkElementFactory sv = new FrameworkElementFactory(typeof(ScrollViewer));
+            sv.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            FrameworkElementFactory itemsHost = new FrameworkElementFactory(typeof(StackPanel));
+            itemsHost.SetValue(Panel.IsItemsHostProperty, true);
+            sv.AppendChild(itemsHost);
+            dropBd.AppendChild(sv);
+            popup.AppendChild(dropBd);
+            root.AppendChild(popup);
+
+            tpl.VisualTree = root;
+            box.Template = tpl;
+        }
+
+        private Style BuildSlimScrollBarStyle()
+        {
+            Style style = new Style(typeof(ScrollBar));
+            style.Setters.Add(new Setter(FrameworkElement.WidthProperty, 7.0));
+            style.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 7.0));
+            style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+
+            string thumbHex = _palette.IsDark ? "#555555" : "#C4C4C4";
+            string xaml =
+                "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ScrollBar'>" +
+                "<Grid Background='Transparent'>" +
+                "<Track Name='PART_Track' IsDirectionReversed='True'>" +
+                "<Track.Thumb>" +
+                "<Thumb>" +
+                "<Thumb.Template>" +
+                "<ControlTemplate TargetType='Thumb'>" +
+                "<Border CornerRadius='3' Margin='1,2,1,2' Background='" + thumbHex + "' />" +
+                "</ControlTemplate>" +
+                "</Thumb.Template>" +
+                "</Thumb>" +
+                "</Track.Thumb>" +
+                "</Track>" +
+                "</Grid>" +
+                "</ControlTemplate>";
+            ControlTemplate tpl = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml);
+            style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+            return style;
+        }
+
+        private Style BuildThemedContextMenuStyle()
+        {
+            Style style = new Style(typeof(ContextMenu));
+            style.Setters.Add(new Setter(Control.BackgroundProperty, _palette.ListSurface));
+            style.Setters.Add(new Setter(Control.ForegroundProperty, _palette.Ink));
+            style.Setters.Add(new Setter(Control.BorderBrushProperty, _palette.Line));
+            style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+
+            ControlTemplate tpl = new ControlTemplate(typeof(ContextMenu));
+            FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+            bd.SetValue(Border.BackgroundProperty, _palette.ListSurface);
+            bd.SetValue(Border.BorderBrushProperty, _palette.Line);
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bd.SetValue(Border.PaddingProperty, new Thickness(2, 4, 2, 4));
+            FrameworkElementFactory host = new FrameworkElementFactory(typeof(StackPanel));
+            host.SetValue(Panel.IsItemsHostProperty, true);
+            bd.AppendChild(host);
+            tpl.VisualTree = bd;
+            style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+            return style;
+        }
+
+        private Style BuildThemedMenuItemStyle()
+        {
+            Style style = new Style(typeof(MenuItem));
+            style.Setters.Add(new Setter(Control.ForegroundProperty, _palette.Ink));
+            style.Setters.Add(new Setter(Control.FontSizeProperty, 12.5));
+
+            ControlTemplate tpl = new ControlTemplate(typeof(MenuItem));
+            FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+            bd.Name = "MenuBd";
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(3));
+            bd.SetValue(Border.PaddingProperty, new Thickness(10, 6, 14, 6));
+            bd.SetValue(Border.MarginProperty, new Thickness(2, 1, 2, 1));
+
+            FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(ContentPresenter.ContentSourceProperty, "Header");
+            bd.AppendChild(cp);
+            tpl.VisualTree = bd;
+
+            Trigger hl = new Trigger { Property = MenuItem.IsHighlightedProperty, Value = true };
+            hl.Setters.Add(new Setter(Border.BackgroundProperty, _palette.Selected, "MenuBd"));
+            tpl.Triggers.Add(hl);
+
+            Trigger dis = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+            dis.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45));
+            tpl.Triggers.Add(dis);
+
+            style.Setters.Add(new Setter(Control.TemplateProperty, tpl));
+            return style;
         }
 
         private UIElement MakeSettingsActionRow(string title, string buttonLabel, Action onClick)
@@ -1482,7 +2323,7 @@ namespace AntigravitySwitcher.UI
             bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
 
             FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
-            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            cp.SetValue(ContentPresenter.HorizontalAlignmentProperty, new TemplateBindingExtension(Control.HorizontalContentAlignmentProperty));
             cp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
             bd.AppendChild(cp);
             tpl.VisualTree = bd;

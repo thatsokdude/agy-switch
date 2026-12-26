@@ -179,4 +179,4 @@ if (Test-Path $testLog) { Remove-Item $testLog -Force }
 $proc = Start-Process -FilePath $OutExe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
 if (Test-Path $testLog) { Get-Content $testLog }
 if ($proc.ExitCode -ne 0) { throw "Self-tests failed with exit code $($proc.ExitCode)" }
-Write-Host "Build and all 11 self-tests succeeded." -ForegroundColor Green
+Write-Host "Build and all self-tests succeeded." -ForegroundColor Green
